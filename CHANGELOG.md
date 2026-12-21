@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+- Recognise MariBank bill payment emails whose subject is misspelled ("Successful BiIl Payment to PLDT").
+- Transfers to or from your own Wallet accounts (matched by the last 4 digits of the bank account number) become paired transfers instead of income or expense.
+- Grab rides default to Transportation, matching how they are recorded in Wallet.
+- Planned-payment matching looks at plans on every account and picks the best match by amount and name.
+- Custom merchant and biller rules no longer switch off the built-in GRAB and MERALCO rules.
+
 ## 0.2.1
 
 - Remove stale account entities automatically: retained MQTT discovery and state topics for accounts that no longer exist, or that older versions named differently, are cleared after each fully successful sync. No need to delete them by hand.

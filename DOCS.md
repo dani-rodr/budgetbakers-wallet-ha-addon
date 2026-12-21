@@ -72,17 +72,17 @@ The add-on checks the label every `gmail_poll_interval_seconds` and moves each p
 | Email | Result |
 |-------|--------|
 | MariCard Credit / Debit transaction | Expense on the credit / debit account. Merchant rules set the category; `GRAB` defaults to Restaurants & fast food with label Grabfood |
-| Grab e-receipt | Updates the matching card record (same amount, up to 12 h later): GrabFood → Restaurants & fast food, GrabMart pharmacy → Health care & doctor, other GrabMart → Groceries, rides → Taxi (label Grabcar). Adds the merchant and booking code |
+| Grab e-receipt | Updates the matching card record (same amount, up to 12 h later): GrabFood → Restaurants & fast food, GrabMart pharmacy → Health care & doctor, other GrabMart → Groceries, rides → Transportation (label Grabcar). Adds the merchant and booking code |
 | Grab order cancelled | Deletes the matching card record if one was created |
 | Shopee payment | Expense (Shopping, label Shopee); skipped if a card alert for the same amount already recorded it |
 | Bill payment | Expense; `biller_rules` set the category (MERALCO → Energy & utilities) |
-| MariBank / InstaPay transfer sent | Expense on the debit account (label Instapay for InstaPay) |
+| MariBank / InstaPay transfer sent | Expense on the debit account (label Instapay for InstaPay); a transfer to one of your own Wallet accounts becomes a paired transfer |
 | Transfer refunded | Deletes the matching transfer record, or notifies you if none was imported |
-| Transfer received | Income on the debit account, unless the sender matches `ignore_incoming_from` |
+| Transfer received | Income on the debit account, unless the sender matches `ignore_incoming_from`. From one of your own Wallet accounts (matched by the last 4 digits of its bank account number, e.g. `BPI - 5829`) it becomes a paired transfer |
 | MariCard Credit bill repayment | Transfer from the debit account to the credit account |
 | Foreign-currency charge | Not recorded; you get a notification to add it with the final PHP amount |
 
-Bill payments, transfers and credit repayments that look like one of your Wallet **planned payments** (same account, due within 10 days, matching name or amount) are not recorded when `planned_payment_mode: notify`. You get a notification to confirm the planned payment in Wallet instead, so it is not counted twice.
+Bill payments, transfers and credit repayments that look like one of your Wallet **planned payments** (due within 10 days, matching name or amount; plans on any account count, so an envelope account such as a Meralco cash account is found too) are not recorded when `planned_payment_mode: notify`. You get a notification to confirm the planned payment in Wallet instead, so it is not counted twice.
 
 The add-on only updates or deletes records it created itself. Its state is kept in `/data/gmail_state.json` (`/data/gmail_state_dry_run.json` in dry run).
 
@@ -100,4 +100,8 @@ biller_rules:
     category: Energy & utilities
 ```
 
-`match` is case-insensitive text found in the merchant or biller name; `labels` is a comma-separated list of Wallet label names. Setting `merchant_rules` replaces the default GRAB rule, so include it if you still want it.
+`match` is case-insensitive text found in the merchant or biller name; `labels` is a comma-separated list of Wallet label names. Your rules are checked first; the built-in GRAB and MERALCO rules still apply to anything they don't match.
+
+### Not covered by email
+
+MariBank sends no email for successful InstaPay transfers (only for refunded ones), mobile load purchases or interest earned, so those still need to be recorded in Wallet yourself.

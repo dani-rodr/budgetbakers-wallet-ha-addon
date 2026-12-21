@@ -134,7 +134,8 @@ def _parse_maribank(subject: str, text: str, occurred_at: datetime, message_id: 
             reference=reference.group(1) if reference else None,
         )
 
-    if subject_lower.startswith("successful bill payment"):
+    # MariBank's own subjects are inconsistent ("Successful BiIl Payment to PLDT"), so detect by body.
+    if re.match(r"successful bi[il1]l payment", subject_lower) or ("Biller:" in text and "Bill Amount:" in text):
         match = _search(r"Biller: (.+?) Bill Amount: " + _CURRENCY_AMOUNT, text)
         if not match:
             return None

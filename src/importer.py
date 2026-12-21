@@ -29,7 +29,7 @@ DEFAULT_GRAB_RULES = {
     "food": {"category": "Restaurants & fast food", "labels": ["Grabfood"]},
     "mart_pharmacy": {"category": "Health care & doctor", "labels": ["Grabfood"]},
     "mart": {"category": "Groceries", "labels": ["Grabfood"]},
-    "ride": {"category": "Taxi", "labels": ["Grabcar"]},
+    "ride": {"category": "Transportation", "labels": ["Grabcar"]},
 }
 DEFAULT_BILLER_RULES = [
     {"match": "MERALCO", "category": "Energy & utilities", "labels": []},
@@ -134,8 +134,9 @@ class EmailImporter:
         self._credit_account = config["maribank_credit_account"]
         self._debit_account = config["maribank_debit_account"]
         self._shopee_account = config.get("shopee_payment_account") or self._credit_account
-        self._merchant_rules = config.get("merchant_rules") or DEFAULT_MERCHANT_RULES
-        self._biller_rules = config.get("biller_rules") or DEFAULT_BILLER_RULES
+        # User rules are checked first; the defaults still apply to anything they don't match.
+        self._merchant_rules = list(config.get("merchant_rules") or []) + DEFAULT_MERCHANT_RULES
+        self._biller_rules = list(config.get("biller_rules") or []) + DEFAULT_BILLER_RULES
         self._grab_rules = {**DEFAULT_GRAB_RULES, **(config.get("grab_rules") or {})}
         self._ignore_incoming = [s.lower() for s in config.get("ignore_incoming_from", ["Wise"])]
         self._planned_mode = config.get("planned_payment_mode", "notify")
@@ -250,6 +251,9 @@ class EmailImporter:
 
     def _on_transfer_out(self, event: ep.EmailEvent) -> str:
         account = self.lookups.account(self._debit_account)
+        own = self._own_account(event.counterparty, exclude=account)
+        if own:
+            return self._own_transfer(event, account, own, -event.amount)
         if self._planned_payment_handled(event, account):
             return "planned_payment_notified"
         labels = ["Instapay"] if event.details.get("channel") == "instapay" else []
@@ -262,6 +266,9 @@ class EmailImporter:
         if any(word in sender for word in self._ignore_incoming):
             return "ignored_by_rule"
         account = self.lookups.account(self._debit_account)
+        own = self._own_account(event.counterparty, exclude=account)
+        if own:
+            return self._own_transfer(event, account, own, event.amount)
         body = self._record_body(event, account, event.amount, "Unknown income", [], event.counterparty, f"Transfer ref {event.reference}")
         record_id = self._create(body)
         self._remember(event, account, record_id)
@@ -336,6 +343,29 @@ class EmailImporter:
 
     # ---- helpers ------------------------------------------------------------------------
 
+    def _own_account(self, counterparty: str | None, exclude: dict) -> dict | None:
+        """A Wallet account whose bank account number ends with the digits after the name ("BPI - 5829")."""
+        match = re.search(r"(\d{4})\s*$", counterparty or "")
+        if not match:
+            return None
+        for account in self.lookups.accounts:
+            number = re.sub(r"\D", "", account.get("bankAccountNumber") or "")
+            if account.get("id") != exclude.get("id") and not account.get("archived") and number.endswith(match.group(1)):
+                return account
+        return None
+
+    def _own_transfer(self, event: ep.EmailEvent, account: dict, other: dict, amount: float) -> str:
+        body = {
+            "accountId": account["id"],
+            "amount": round(amount, 2),
+            "recordDate": event.occurred_at.isoformat(),
+            "note": _note(f"Transfer ref {event.reference}", event.message_id),
+            "transfer": {"pairingMode": "new", "accountId": other["id"]},
+        }
+        record_id = self._create(body)
+        self._remember(event, account, record_id)
+        return f"created_transfer_{'from' if amount > 0 else 'to'}_{other.get('name')}"
+
     def _grab_category(self, receipt: dict) -> tuple[str | None, list[str]]:
         service = receipt.get("service")
         if service == "mart" and any(w in (receipt.get("counterparty") or "").lower() for w in PHARMACY_WORDS):
@@ -380,7 +410,7 @@ class EmailImporter:
     def _planned_payment_handled(self, event: ep.EmailEvent, account: dict, keyword: str | None = None) -> bool:
         if self._planned_mode != "notify":
             return False
-        order = find_planned_payment(self.lookups.standing_orders, account["id"], event, keyword)
+        order = find_planned_payment(self.lookups.standing_orders, account["id"], event, keyword, transfer=event.kind == ep.CREDIT_REPAYMENT)
         if not order:
             return False
         self._notify(
@@ -492,20 +522,34 @@ class EmailImporter:
 # ---- module helpers ---------------------------------------------------------------------
 
 
-def find_planned_payment(orders: list[dict], account_id: str, event: ep.EmailEvent, keyword: str | None = None) -> dict | None:
-    """A planned payment on this account, due near the event, that matches by name or amount."""
+TRANSFER_CATEGORY_ID = "5c5c4e21-00c8-8000-8000-000000000000"
+
+
+def find_planned_payment(
+    orders: list[dict], account_id: str, event: ep.EmailEvent, keyword: str | None = None, transfer: bool = False
+) -> dict | None:
+    """The planned payment, on any account, due near the event that best matches it by amount and name.
+
+    Plans paid through an envelope account (e.g. a "Meralco" cash account) are found too; ties go to
+    the paying account, and to transfer plans only when the event itself is a transfer.
+    """
     keyword = (keyword or _first_word(event.counterparty) or "").lower()
+    best, best_score = None, None
     for order in orders:
-        if order.get("accountId") != account_id or order.get("type") != "expense" or not order.get("dueDate"):
+        if order.get("type") != "expense" or not order.get("dueDate"):
             continue
         if not any(abs(due - event.occurred_at) <= PLANNED_WINDOW for due in _due_dates(order)):
             continue
         amount = float(order.get("amount") or 0)
         amount_matches = amount >= 50 and abs(amount - event.amount) <= 0.1 * amount
         name_matches = bool(keyword) and len(keyword) >= 3 and keyword in (order.get("name") or "").lower()
-        if amount_matches or name_matches:
-            return order
-    return None
+        if not (amount_matches or name_matches):
+            continue
+        is_transfer_plan = order.get("categoryId") == TRANSFER_CATEGORY_ID
+        score = (amount_matches and name_matches, is_transfer_plan == transfer, amount_matches, order.get("accountId") == account_id)
+        if best_score is None or score > best_score:
+            best, best_score = order, score
+    return best
 
 
 def _due_dates(order: dict) -> list[datetime]:

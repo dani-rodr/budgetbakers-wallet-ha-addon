@@ -14,12 +14,14 @@ from tests import fixtures as fx  # noqa: E402
 T0 = datetime(2026, 12, 20, 12, 36, 58, tzinfo=timezone.utc)
 
 CREDIT = {"id": "acc-credit", "name": "Credit Card", "currencyCode": "PHP"}
-DEBIT = {"id": "acc-debit", "name": "Maribank", "currencyCode": "PHP"}
+DEBIT = {"id": "acc-debit", "name": "Maribank", "currencyCode": "PHP", "bankAccountNumber": "****1111"}
+BPI = {"id": "acc-bpi", "name": "BPI", "currencyCode": "PHP", "bankAccountNumber": "****5555"}
 CATEGORIES = [
     {"id": "cat-food", "name": "Restaurants & fast food"},
     {"id": "cat-health", "name": "Health care & doctor"},
     {"id": "cat-groceries", "name": "Groceries"},
     {"id": "cat-taxi", "name": "Taxi"},
+    {"id": "cat-transport", "name": "Transportation"},
     {"id": "cat-energy", "name": "Energy & utilities"},
     {"id": "cat-shopping", "name": "Shopping"},
     {"id": "cat-unknown-income", "name": "Unknown income"},
@@ -38,7 +40,7 @@ class FakeWallet:
         self.standing_orders = standing_orders or []
 
     def fetch_accounts(self):
-        return WalletResponse(payload={"accounts": [CREDIT, DEBIT]}, metadata={})
+        return WalletResponse(payload={"accounts": [CREDIT, DEBIT, BPI]}, metadata={})
 
     def fetch_categories(self):
         return CATEGORIES
@@ -164,7 +166,7 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual(self.wallet.created, [])
         self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE, T0, "m2")
         created = self.wallet.created[0]
-        self.assertEqual((created["categoryId"], created["labelIds"]), ("cat-taxi", ["lab-grabcar"]))
+        self.assertEqual((created["categoryId"], created["labelIds"]), ("cat-transport", ["lab-grabcar"]))
         self.assertEqual(importer.state.data["pending_receipts"], [])
 
     def test_pharmacy_grabmart_is_health(self):
@@ -289,6 +291,49 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual(len(self.wallet.created), 1)
         self.feed(restarted, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(minutes=50), "m2")
         self.assertEqual(self.wallet.patched[0]["id"], "rec-1")
+
+    def test_bill_subject_typo_still_parsed(self):
+        pldt = fx.BILL.replace("363.49", "2099.00").replace("MERALCO", "PLDT (INTERNET)")
+        event = ep.parse_email(fx.MARIBANK, "Successful BiIl Payment to PLDT (INTERNET)", pldt, T0, "m")
+        self.assertEqual((event.kind, event.amount, event.counterparty), (ep.BILL_PAYMENT, 2099.0, "PLDT (INTERNET)"))
+
+    def test_incoming_from_own_account_is_paired_transfer(self):
+        importer = self.make()
+        body = fx.TRANSFER_IN_FRIEND.replace("PEDRO SANTOS - 4444", "BPI / VYBE by BPI - 5555")
+        self.feed(importer, fx.MARIBANK, "MariBank Transfer Notification", body, T0, "m1")
+        created = self.wallet.created[0]
+        self.assertEqual((created["accountId"], created["amount"]), ("acc-debit", 1500.0))
+        self.assertEqual(created["transfer"], {"pairingMode": "new", "accountId": "acc-bpi"})
+        self.assertNotIn("categoryId", created)
+
+    def test_outgoing_to_own_account_is_paired_transfer(self):
+        importer = self.make()
+        body = fx.TRANSFER_OUT.replace("MariBank - 2222", "BPI - 5555")
+        self.feed(importer, fx.MARIBANK, "Successful MariBank Transfer", body, T0, "m1")
+        created = self.wallet.created[0]
+        self.assertEqual((created["amount"], created["transfer"]["accountId"]), (-50000.0, "acc-bpi"))
+
+    def test_planned_payment_prefers_envelope_plan_matching_amount_and_name(self):
+        plans = [
+            {"name": "Water + Remaining Meralco", "accountId": "acc-debit", "amount": 1000, "type": "expense",
+             "dueDate": "2026-12-18T04:00:00.000Z", "recurrenceRule": "FREQ=MONTHLY", "categoryId": "cat-energy"},
+            {"name": "Meralco Advance Transfer", "accountId": "acc-debit", "amount": 9000, "type": "expense",
+             "dueDate": "2026-12-04T04:00:00.000Z", "recurrenceRule": "FREQ=MONTHLY",
+             "categoryId": "5c5c4e21-00c8-8000-8000-000000000000"},
+            {"name": "Meralco Payment", "accountId": "acc-meralco", "amount": 9000, "type": "expense",
+             "dueDate": "2026-12-18T04:00:00.000Z", "recurrenceRule": "FREQ=MONTHLY", "categoryId": "cat-energy"},
+        ]
+        nov26 = datetime(2026, 11, 26, 4, 5, tzinfo=timezone.utc)
+        big = ep.parse_email(fx.MARIBANK, "Successful Bill Payment to MERALCO", fx.BILL.replace("363.49", "9000.00"), nov26, "m")
+        self.assertEqual(find_planned_payment(plans, "acc-debit", big)["name"], "Meralco Payment")
+        small = ep.parse_email(fx.MARIBANK, "Successful Bill Payment to MERALCO", fx.BILL, datetime(2026, 12, 17, tzinfo=timezone.utc), "m")
+        self.assertEqual(find_planned_payment(plans, "acc-debit", small)["name"], "Water + Remaining Meralco")
+
+    def test_user_merchant_rules_keep_defaults(self):
+        importer = self.make(merchant_rules=[{"match": "NOWSERVING", "category": "Health care & doctor", "labels": []}])
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE.replace("GRAB", "XDT*NOWSERVING DOCTORS"), T0, "m1")
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE.replace("645.00", "100.00"), T0, "m2")
+        self.assertEqual([r["categoryId"] for r in self.wallet.created], ["cat-health", "cat-food"])
 
     def test_failing_write_is_retried_then_given_up(self):
         importer = self.make()
