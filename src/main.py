@@ -164,9 +164,8 @@ def do_sync(client: WalletApiClient, bridge: WalletMqttBridge, config: dict, tri
         if "accounts" in config["publish"]:
             accounts_response = client.fetch_accounts()
             bridge.publish_accounts(accounts_response.payload)
-            bridge.publish_account_entities(
-                _build_account_summaries(client, accounts_response.payload, config.get("balance_overrides", []))
-            )
+            summaries, complete = _build_account_summaries(client, accounts_response.payload, config.get("balance_overrides", []))
+            bridge.publish_account_entities(summaries, remove_stale=complete)
             metadata = accounts_response.metadata
 
         if "recent_transactions" in config["publish"]:
@@ -207,8 +206,10 @@ def do_sync(client: WalletApiClient, bridge: WalletMqttBridge, config: dict, tri
         return last_successful_sync_at
 
 
-def _build_account_summaries(client: WalletApiClient, accounts_payload: dict, balance_overrides: list[dict]) -> list[dict]:
+def _build_account_summaries(client: WalletApiClient, accounts_payload: dict, balance_overrides: list[dict]) -> tuple[list[dict], bool]:
+    """Return the summaries and whether every account succeeded."""
     account_summaries = []
+    complete = True
 
     for account in accounts_payload.get("accounts", []):
         account_id = account.get("id")
@@ -219,8 +220,9 @@ def _build_account_summaries(client: WalletApiClient, accounts_payload: dict, ba
             account_summaries.append(_build_account_summary(client, account, accounts_payload, balance_overrides))
         except Exception as exc:
             logger.error("Failed to build summary for account %s: %s", account.get("name") or account_id, exc, exc_info=True)
+            complete = False
 
-    return account_summaries
+    return account_summaries, complete
 
 
 def _build_account_summary(client: WalletApiClient, account: dict, accounts_payload: dict, balance_overrides: list[dict]) -> dict:

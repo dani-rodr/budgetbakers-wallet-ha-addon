@@ -1,10 +1,14 @@
 # Changelog
 
+## 0.2.1
+
+- Remove stale account entities automatically: retained MQTT discovery and state topics for accounts that no longer exist, or that older versions named differently, are cleared after each fully successful sync. No need to delete them by hand.
+
 ## 0.2.0
 
 - Add Gmail import: MariBank card alerts, Shopee and bill payments, transfers, credit repayments and Grab receipts become Wallet records, with dry-run mode, Grab enrichment and cancellation handling, and planned-payment awareness.
 - Use Wallet's own account balance instead of rebuilding it from full history on every poll (far fewer API calls; balance sensors now have currency units for statistics).
-- Account entities are now keyed by account id, so renaming an account no longer creates duplicates. Existing account entities are replaced once; delete the old ones in Home Assistant.
+- Account entities are now keyed by account id, so renaming an account no longer creates duplicates. Existing account entities are replaced once.
 - Re-announce availability after an MQTT reconnect so entities don't stay unavailable.
 - One bad account or record no longer fails the whole sync; `balance_overrides[].as_of` is validated at startup and compared as a real timestamp.
 

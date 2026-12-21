@@ -46,6 +46,9 @@ class WalletMqttBridge:
             "sw_version": __version__,
         }
         self._published_account_discovery = set()
+        # Retained account topics seen on the broker (ours, from this or older versions).
+        self._seen_account_topics: set[str] = set()
+        self._seen_lock = threading.Lock()
 
     def connect(self) -> bool:
         try:
@@ -178,16 +181,47 @@ class WalletMqttBridge:
                 },
             )
 
-    def publish_account_entities(self, account_summaries: list[dict]) -> None:
+    def publish_account_entities(self, account_summaries: list[dict], remove_stale: bool = True) -> None:
+        current_topics = set()
         for account in account_summaries:
             account_topic = self._account_topic(account["slug"])
             self._publish_json(account_topic, account)
+            current_topics.add(account_topic)
+            current_topics.update(self._account_discovery_topics(account["slug"]))
 
             if account["slug"] in self._published_account_discovery:
                 continue
 
             self._publish_account_discovery(account)
             self._published_account_discovery.add(account["slug"])
+
+        if remove_stale:
+            self._clear_stale_account_topics(current_topics)
+
+    def _clear_stale_account_topics(self, current_topics: set[str]) -> None:
+        """Remove retained entities of accounts that no longer exist or were renamed by older versions."""
+        with self._seen_lock:
+            stale = sorted(self._seen_account_topics - current_topics)
+            self._seen_account_topics -= set(stale)
+        for topic in stale:
+            logger.info("Removing stale retained topic %s", topic)
+            self._client.publish(topic, payload=b"", qos=1, retain=True)
+
+    def _account_discovery_topics(self, slug: str) -> list[str]:
+        base = f"{self.topic_prefix}_account_{slug}"
+        return [
+            f"homeassistant/sensor/{base}_balance/config",
+            f"homeassistant/sensor/{base}_currency/config",
+            f"homeassistant/sensor/{base}_record_count/config",
+            f"homeassistant/sensor/{base}_last_record_date/config",
+            f"homeassistant/binary_sensor/{base}_archived/config",
+        ]
+
+    def _is_account_topic(self, topic: str) -> bool:
+        parts = topic.split("/")
+        if len(parts) == 4 and parts[0] == "homeassistant" and parts[3] == "config":
+            return parts[2].startswith(f"{self.topic_prefix}_account_")
+        return topic.startswith(self._topic("accounts/")) and topic.endswith("/summary") and topic != self._topic("accounts/summary")
 
     def publish_status_success(self, attributes: dict) -> None:
         self._publish(self._topic("status/state"), "ON", retain=True)
@@ -335,7 +369,14 @@ class WalletMqttBridge:
     def _on_connect(self, client, userdata, flags, reason_code, properties) -> None:
         if reason_code == 0:
             self._connected.set()
-            client.subscribe(self._topic("command/sync"), qos=1)
+            client.subscribe(
+                [
+                    (self._topic("command/sync"), 1),
+                    ("homeassistant/sensor/+/config", 1),
+                    ("homeassistant/binary_sensor/+/config", 1),
+                    (self._topic("accounts/+/summary"), 1),
+                ]
+            )
             # The broker publishes our "offline" will on any unclean disconnect, so re-announce on every (re)connect.
             self.publish_online()
             logger.info("Connected to MQTT broker and subscribed to %s", self._topic("command/sync"))
@@ -347,6 +388,15 @@ class WalletMqttBridge:
         logger.warning("Disconnected from MQTT broker: %s", reason_code)
 
     def _on_message(self, client, userdata, message) -> None:
+        if self._is_account_topic(message.topic):
+            with self._seen_lock:
+                if message.payload:
+                    self._seen_account_topics.add(message.topic)
+                else:
+                    self._seen_account_topics.discard(message.topic)
+            return
+        if message.topic != self._topic("command/sync"):
+            return
         payload = message.payload.decode("utf-8").strip().lower()
         if payload == "now":
             logger.info("Manual sync requested via MQTT")
