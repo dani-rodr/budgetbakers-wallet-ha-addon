@@ -3,6 +3,8 @@ import logging
 import os
 import urllib.request
 
+from src.wallet_api import parse_timestamp
+
 
 DEFAULT_CONFIG = {
     "wallet_token": "",
@@ -12,6 +14,22 @@ DEFAULT_CONFIG = {
     "balance_overrides": [],
     "publish": ["accounts", "recent_transactions", "status"],
     "log_level": "info",
+    "gmail_enabled": False,
+    "gmail_address": "",
+    "gmail_app_password": "",
+    "gmail_label": "wallet-import",
+    "gmail_processed_label": "wallet-imported",
+    "gmail_poll_interval_seconds": 120,
+    "gmail_dry_run": True,
+    "gmail_import_since": None,
+    "maribank_credit_account": "Credit Card",
+    "maribank_debit_account": "Maribank",
+    "shopee_payment_account": None,
+    "planned_payment_mode": "notify",
+    "ignore_incoming_from": ["Wise"],
+    "merchant_rules": [],
+    "biller_rules": [],
+    "notify_service": None,
     "mqtt_host": None,
     "mqtt_port": 1883,
     "mqtt_username": None,
@@ -34,6 +52,9 @@ def read_config() -> dict:
         config["balance_overrides"] = _normalize_balance_overrides(options.get("balance_overrides", config["balance_overrides"]))
         config["publish"] = options.get("publish", config["publish"])
         config["log_level"] = options.get("log_level", config["log_level"])
+        for key in GMAIL_KEYS:
+            if key in options and options[key] is not None:
+                config[key] = options[key]
 
     config.update(_get_mqtt_from_supervisor())
 
@@ -46,6 +67,11 @@ def read_config() -> dict:
     if os.environ.get("WALLET_TOKEN"):
         config["wallet_token"] = os.environ["WALLET_TOKEN"]
 
+    if os.environ.get("GMAIL_APP_PASSWORD"):
+        config["gmail_app_password"] = os.environ["GMAIL_APP_PASSWORD"]
+
+    _validate_gmail(config)
+
     if not config["wallet_token"]:
         raise RuntimeError("Configuration value 'wallet_token' is required")
 
@@ -53,6 +79,47 @@ def read_config() -> dict:
         raise RuntimeError("No MQTT broker configured. Install Mosquitto or expose MQTT_HOST variables.")
 
     return config
+
+
+GMAIL_KEYS = (
+    "gmail_enabled",
+    "gmail_address",
+    "gmail_app_password",
+    "gmail_label",
+    "gmail_processed_label",
+    "gmail_poll_interval_seconds",
+    "gmail_dry_run",
+    "gmail_import_since",
+    "maribank_credit_account",
+    "maribank_debit_account",
+    "shopee_payment_account",
+    "planned_payment_mode",
+    "ignore_incoming_from",
+    "merchant_rules",
+    "biller_rules",
+    "notify_service",
+)
+
+
+def _validate_gmail(config: dict) -> None:
+    if not config["gmail_enabled"]:
+        return
+    if not config["gmail_address"] or not config["gmail_app_password"]:
+        raise RuntimeError("gmail_enabled requires 'gmail_address' and 'gmail_app_password'")
+    if config["planned_payment_mode"] not in ("notify", "create"):
+        raise RuntimeError("Configuration value 'planned_payment_mode' must be 'notify' or 'create'")
+    if config["gmail_import_since"]:
+        try:
+            parse_timestamp(config["gmail_import_since"])
+        except ValueError as exc:
+            raise RuntimeError("Configuration value 'gmail_import_since' is not an ISO date/time") from exc
+    config["gmail_poll_interval_seconds"] = max(30, int(config["gmail_poll_interval_seconds"]))
+    for key in ("merchant_rules", "biller_rules"):
+        for index, rule in enumerate(config[key] or [], start=1):
+            if not isinstance(rule, dict) or not rule.get("match"):
+                raise RuntimeError(f"Configuration value '{key}[{index}]' needs a 'match' text")
+            labels = rule.get("labels") or []
+            rule["labels"] = [part.strip() for part in labels.split(",") if part.strip()] if isinstance(labels, str) else list(labels)
 
 
 def configure_logging(log_level: str) -> None:
@@ -92,6 +159,12 @@ def _normalize_balance_overrides(raw_overrides: list[dict] | None) -> list[dict]
         as_of = _optional_string(item.get("as_of"))
         if not as_of:
             raise RuntimeError(f"Configuration value 'balance_overrides[{index}].as_of' is required")
+        try:
+            as_of = parse_timestamp(as_of).isoformat()
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Configuration value 'balance_overrides[{index}].as_of' is not an ISO date/time: {as_of}"
+            ) from exc
 
         normalized.append(
             {

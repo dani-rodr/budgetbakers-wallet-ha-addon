@@ -6,6 +6,10 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 
+class WalletApiError(RuntimeError):
+    pass
+
+
 @dataclass
 class WalletResponse:
     payload: dict
@@ -112,13 +116,58 @@ class WalletApiClient:
             metadata=metadata or {},
         )
 
+    def create_records(self, records: list[dict]) -> list[dict]:
+        return self._write("POST", "/records", records)
+
+    def patch_records(self, records: list[dict]) -> list[dict]:
+        return self._write("PATCH", "/records", records)
+
+    def delete_records(self, record_ids: list[str]) -> list[dict]:
+        return self._write("DELETE", "/records", {"ids": record_ids})
+
+    def fetch_categories(self) -> list[dict]:
+        return self._fetch_all("/categories", "categories")
+
+    def fetch_labels(self) -> list[dict]:
+        return self._fetch_all("/labels", "labels")
+
+    def fetch_standing_orders(self) -> list[dict]:
+        return self._fetch_all("/standing-orders", "standingOrders")
+
+    def _fetch_all(self, path: str, key: str) -> list[dict]:
+        items = []
+        offset = 0
+        while True:
+            response = self._session.get(
+                f"{self._base_url}{path}", params={"limit": 200, "offset": offset}, timeout=30
+            )
+            response.raise_for_status()
+            data = response.json()
+            items.extend(data.get(key, []))
+            next_offset = data.get("nextOffset")
+            if next_offset is None:
+                return items
+            offset = int(next_offset)
+
+    def _write(self, method: str, path: str, body) -> list[dict]:
+        """Send a batch write; raise if any item failed, return the per-item results."""
+        response = self._session.request(method, f"{self._base_url}{path}", json=body, timeout=30)
+        if response.status_code >= 400:
+            raise WalletApiError(f"{method} {path} failed with HTTP {response.status_code}: {response.text[:500]}")
+        data = response.json()
+        results = data.get("results", [])
+        failed = [item for item in results if not item.get("success")]
+        if failed:
+            raise WalletApiError(f"{method} {path}: {len(failed)} item(s) failed: {failed}")
+        return results
+
     def _account_record_queries(self, account_id: str, start_record_date: str | None) -> list[list[tuple[str, str]]]:
         base_params = [("accountId", account_id)]
         if not start_record_date:
             return [base_params]
 
         query_windows = []
-        window_start = _parse_api_timestamp(start_record_date).date()
+        window_start = parse_timestamp(start_record_date).date()
         window_end = datetime.now(timezone.utc).date() + timedelta(days=1)
 
         while window_start < window_end:
@@ -149,8 +198,12 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _parse_api_timestamp(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def parse_timestamp(value: str) -> datetime:
+    """Parse an ISO date or datetime into an aware UTC datetime (naive and date-only values are UTC)."""
+    parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _to_int(value: str | None) -> int | None:

@@ -1,0 +1,578 @@
+"""Turn parsed email events into Wallet records.
+
+The bank alert is the source of truth for account, amount and time. Grab receipts only
+enrich a record that a card charge already created; Grab cancellations delete it.
+The importer only ever patches or deletes records it created itself (tracked in its ledger).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import uuid
+from collections import deque
+from datetime import datetime, timedelta, timezone
+
+from src import email_parsers as ep
+from src.wallet_api import WalletApiClient, parse_timestamp
+
+logger = logging.getLogger(__name__)
+
+PHARMACY_WORDS = ("drug", "pharma", "botika", "medic", "southstar", "mercury", "watsons", "generika", "chemist")
+
+DEFAULT_MERCHANT_RULES = [
+    {"match": "GRAB", "category": "Restaurants & fast food", "labels": ["Grabfood"]},
+]
+DEFAULT_GRAB_RULES = {
+    "food": {"category": "Restaurants & fast food", "labels": ["Grabfood"]},
+    "mart_pharmacy": {"category": "Health care & doctor", "labels": ["Grabfood"]},
+    "mart": {"category": "Groceries", "labels": ["Grabfood"]},
+    "ride": {"category": "Taxi", "labels": ["Grabcar"]},
+}
+DEFAULT_BILLER_RULES = [
+    {"match": "MERALCO", "category": "Energy & utilities", "labels": []},
+]
+
+RECEIPT_WINDOW_BEFORE = timedelta(hours=1)  # receipt email may arrive slightly before the alert
+RECEIPT_WINDOW_AFTER = timedelta(hours=12)
+DUPLICATE_WINDOW = timedelta(minutes=15)
+PLANNED_WINDOW = timedelta(days=10)
+LEDGER_TTL = timedelta(days=14)
+PENDING_RECEIPT_TTL = timedelta(hours=24)
+PROCESSED_TTL = timedelta(days=90)
+MAX_ATTEMPTS = 3
+
+
+class ImportState:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.data = {"live_since": None, "processed": {}, "failures": {}, "ledger": [], "pending_receipts": []}
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as handle:
+                self.data.update(json.load(handle))
+
+    def save(self) -> None:
+        tmp = f"{self.path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(self.data, handle, indent=1)
+        os.replace(tmp, self.path)
+
+    def prune(self, now: datetime) -> None:
+        def fresh(iso: str, ttl: timedelta) -> bool:
+            return now - parse_timestamp(iso) < ttl
+
+        self.data["processed"] = {k: v for k, v in self.data["processed"].items() if fresh(v["at"], PROCESSED_TTL)}
+        self.data["ledger"] = [e for e in self.data["ledger"] if fresh(e["occurred_at"], LEDGER_TTL)]
+        kept = []
+        for receipt in self.data["pending_receipts"]:
+            if fresh(receipt["occurred_at"], PENDING_RECEIPT_TTL):
+                kept.append(receipt)
+            else:
+                logger.info("Grab receipt %s (₱%.2f) never matched a bank alert; dropping it", receipt.get("reference"), receipt["amount"])
+        self.data["pending_receipts"] = kept
+
+
+class WalletLookups:
+    """Name → id resolution for accounts, categories and labels, refreshed hourly."""
+
+    def __init__(self, client: WalletApiClient) -> None:
+        self._client = client
+        self._loaded_at: datetime | None = None
+        self.accounts: list[dict] = []
+        self.categories: list[dict] = []
+        self.labels: list[dict] = []
+        self.standing_orders: list[dict] = []
+
+    def refresh(self, now: datetime, force: bool = False) -> None:
+        if not force and self._loaded_at and now - self._loaded_at < timedelta(hours=1):
+            return
+        self.accounts = self._client.fetch_accounts().payload["accounts"]
+        self.categories = self._client.fetch_categories()
+        self.labels = self._client.fetch_labels()
+        self.standing_orders = self._client.fetch_standing_orders()
+        self._loaded_at = now
+
+    def account(self, name_or_id: str) -> dict:
+        by_id = [a for a in self.accounts if a.get("id") == name_or_id]
+        if by_id:
+            return by_id[0]
+        by_name = [a for a in self.accounts if (a.get("name") or "").lower() == name_or_id.lower()]
+        if len(by_name) == 1:
+            return by_name[0]
+        if not by_name:
+            raise RuntimeError(f"Wallet account '{name_or_id}' not found")
+        raise RuntimeError(f"Wallet account name '{name_or_id}' is ambiguous; use its id instead")
+
+    def category_id(self, name: str | None) -> str | None:
+        if not name:
+            return None
+        matches = [c for c in self.categories if c.get("id") == name or (c.get("name") or "").lower() == name.lower()]
+        matches.sort(key=lambda c: bool(c.get("customCategory")))  # base categories first
+        if not matches:
+            logger.warning("Wallet category '%s' not found; leaving the record uncategorised", name)
+            return None
+        return matches[0]["id"]
+
+    def label_ids(self, names: list[str] | None) -> list[str]:
+        ids = []
+        for name in names or []:
+            match = next((l for l in self.labels if l.get("id") == name or (l.get("name") or "").lower() == name.lower()), None)
+            if match:
+                ids.append(match["id"])
+            else:
+                logger.warning("Wallet label '%s' not found; skipping it", name)
+        return ids
+
+
+class EmailImporter:
+    def __init__(self, client: WalletApiClient, config: dict, notifier, state_dir: str = "/data") -> None:
+        self._client = client
+        self._notifier = notifier
+        self.dry_run = bool(config.get("gmail_dry_run", True))
+        self._credit_account = config["maribank_credit_account"]
+        self._debit_account = config["maribank_debit_account"]
+        self._shopee_account = config.get("shopee_payment_account") or self._credit_account
+        self._merchant_rules = config.get("merchant_rules") or DEFAULT_MERCHANT_RULES
+        self._biller_rules = config.get("biller_rules") or DEFAULT_BILLER_RULES
+        self._grab_rules = {**DEFAULT_GRAB_RULES, **(config.get("grab_rules") or {})}
+        self._ignore_incoming = [s.lower() for s in config.get("ignore_incoming_from", ["Wise"])]
+        self._planned_mode = config.get("planned_payment_mode", "notify")
+        self._import_since = config.get("gmail_import_since")
+        self.lookups = WalletLookups(client)
+        filename = "gmail_state_dry_run.json" if self.dry_run else "gmail_state.json"
+        self.state = ImportState(os.path.join(state_dir, filename))
+        self.recent_actions: deque[dict] = deque(maxlen=25)
+
+    # ---- entry points -------------------------------------------------------------------
+
+    def begin_poll(self, now: datetime | None = None) -> None:
+        now = now or datetime.now(timezone.utc)
+        self.lookups.refresh(now)
+        self.state.prune(now)
+        if not self.dry_run and not self.state.data.get("live_since"):
+            self.state.data["live_since"] = now.isoformat()
+            logger.info("Gmail import is live from %s; older emails are skipped", now.isoformat())
+        self.state.save()
+
+    def handle(self, sender: str, subject: str, body_text: str, received_at: datetime, message_id: str) -> bool:
+        """Process one email. Return True when it is finished and can be moved out of the label."""
+        processed = self.state.data["processed"]
+        if message_id in processed:
+            return processed[message_id].get("action") != "failed"
+
+        cutoff = self._cutoff()
+        if cutoff and received_at < cutoff:
+            self._mark(message_id, "skipped_before_start")
+            return True
+
+        event = ep.parse_email(sender, subject, body_text, received_at, message_id)
+        if event is None:
+            self._mark(message_id, "ignored")
+            return True
+
+        try:
+            action = self._apply(event)
+        except Exception as exc:  # noqa: BLE001 - one bad email must not stop the rest
+            failures = self.state.data["failures"]
+            failures[message_id] = failures.get(message_id, 0) + 1
+            logger.error("Failed to import %s '%s' (attempt %s): %s", sender, subject, failures[message_id], exc, exc_info=True)
+            if failures[message_id] >= MAX_ATTEMPTS:
+                self._mark(message_id, "failed")
+                self._notify("Wallet import failed", f"Could not import email '{subject}' after {MAX_ATTEMPTS} attempts: {exc}")
+            self.state.save()
+            return False
+
+        self.state.data["failures"].pop(message_id, None)
+        self._mark(message_id, action)
+        self._log_action(event, action)
+        return True
+
+    # ---- dispatch -----------------------------------------------------------------------
+
+    def _apply(self, event: ep.EmailEvent) -> str:
+        handler = {
+            ep.CARD_CHARGE: self._on_card_charge,
+            ep.SHOPEE_PAYMENT: self._on_shopee_payment,
+            ep.BILL_PAYMENT: self._on_bill_payment,
+            ep.TRANSFER_OUT: self._on_transfer_out,
+            ep.TRANSFER_IN: self._on_transfer_in,
+            ep.TRANSFER_REFUND: self._on_transfer_refund,
+            ep.CREDIT_REPAYMENT: self._on_credit_repayment,
+            ep.GRAB_RECEIPT: self._on_grab_receipt,
+            ep.GRAB_CANCELLED: self._on_grab_cancelled,
+        }[event.kind]
+        return handler(event)
+
+    def _on_card_charge(self, event: ep.EmailEvent) -> str:
+        account = self.lookups.account(self._credit_account if event.card == "credit" else self._debit_account)
+        if not self._same_currency(event, account):
+            return "skipped_foreign_currency"
+        if self._find_ledger(kinds=[ep.SHOPEE_PAYMENT], amount=event.amount, around=event.occurred_at, window=DUPLICATE_WINDOW):
+            return "duplicate_of_shopee_payment"
+
+        rule = _match_rule(self._merchant_rules, event.counterparty) or {}
+        category, labels, counterparty, note = rule.get("category"), rule.get("labels", []), event.counterparty, None
+        enriched = False
+        if _is_grab(event.counterparty):
+            receipt = self._take_pending_receipt(event)
+            if receipt:
+                category, labels = self._grab_category(receipt)
+                counterparty = receipt.get("counterparty") or counterparty
+                note = _grab_note(receipt)
+                enriched = True
+
+        record_id = self._create_expense(event, account, category, labels, counterparty, note)
+        self._remember(event, account, record_id, enriched=enriched)
+        return "created_and_enriched" if enriched else "created"
+
+    def _on_shopee_payment(self, event: ep.EmailEvent) -> str:
+        account = self.lookups.account(self._shopee_account)
+        if not self._same_currency(event, account):
+            return "skipped_foreign_currency"
+        if self._find_ledger(kinds=[ep.CARD_CHARGE], amount=event.amount, around=event.occurred_at, window=DUPLICATE_WINDOW):
+            return "duplicate_of_card_charge"
+        record_id = self._create_expense(event, account, "Shopping", ["Shopee"], event.counterparty, f"Shopee ref {event.reference}")
+        self._remember(event, account, record_id)
+        return "created"
+
+    def _on_bill_payment(self, event: ep.EmailEvent) -> str:
+        account = self.lookups.account(self._debit_account)
+        if self._planned_payment_handled(event, account):
+            return "planned_payment_notified"
+        rule = _match_rule(self._biller_rules, event.counterparty) or {}
+        record_id = self._create_expense(
+            event, account, rule.get("category"), rule.get("labels", []), event.counterparty, f"Bill ref {event.reference}"
+        )
+        self._remember(event, account, record_id)
+        return "created"
+
+    def _on_transfer_out(self, event: ep.EmailEvent) -> str:
+        account = self.lookups.account(self._debit_account)
+        if self._planned_payment_handled(event, account):
+            return "planned_payment_notified"
+        labels = ["Instapay"] if event.details.get("channel") == "instapay" else []
+        record_id = self._create_expense(event, account, None, labels, event.counterparty, f"Transfer ref {event.reference}")
+        self._remember(event, account, record_id)
+        return "created"
+
+    def _on_transfer_in(self, event: ep.EmailEvent) -> str:
+        sender = (event.counterparty or "").lower()
+        if any(word in sender for word in self._ignore_incoming):
+            return "ignored_by_rule"
+        account = self.lookups.account(self._debit_account)
+        body = self._record_body(event, account, event.amount, "Unknown income", [], event.counterparty, f"Transfer ref {event.reference}")
+        record_id = self._create(body)
+        self._remember(event, account, record_id)
+        return "created"
+
+    def _on_transfer_refund(self, event: ep.EmailEvent) -> str:
+        entry = self._find_ledger(
+            kinds=[ep.TRANSFER_OUT, ep.BILL_PAYMENT],
+            amount=event.amount,
+            around=event.occurred_at,
+            window=timedelta(days=7),
+            counterparty=event.counterparty,
+        )
+        if entry:
+            self._delete([entry["record_id"]])
+            self.state.data["ledger"].remove(entry)
+            return "deleted_refunded_transfer"
+        self._notify(
+            "Wallet import: transfer refunded",
+            f"{event.currency} {event.amount:,.2f} to {event.counterparty} was refunded, but no imported record matched. "
+            "Check Wallet in case it was recorded by hand.",
+        )
+        return "refund_without_record"
+
+    def _on_credit_repayment(self, event: ep.EmailEvent) -> str:
+        debit = self.lookups.account(self._debit_account)
+        credit = self.lookups.account(self._credit_account)
+        if self._planned_payment_handled(event, debit, keyword="credit card"):
+            return "planned_payment_notified"
+        body = {
+            "accountId": debit["id"],
+            "amount": -round(event.amount, 2),
+            "recordDate": event.occurred_at.isoformat(),
+            "note": _note("MariCard Credit repayment", event.message_id),
+            "transfer": {"pairingMode": "new", "accountId": credit["id"]},
+        }
+        record_id = self._create(body)
+        self._remember(event, debit, record_id)
+        return "created_transfer"
+
+    def _on_grab_receipt(self, event: ep.EmailEvent) -> str:
+        entry = self._find_grab_charge(event)
+        receipt = _receipt_dict(event)
+        if not entry:
+            self.state.data["pending_receipts"].append(receipt)
+            return "waiting_for_bank_alert"
+        category, labels = self._grab_category(receipt)
+        patch = {"id": entry["record_id"], "note": _grab_note(receipt)}
+        category_id = self.lookups.category_id(category)
+        if category_id:
+            patch["categoryId"] = category_id
+        patch["labelIds"] = self.lookups.label_ids(labels)
+        if receipt.get("counterparty"):
+            patch["counterParty"] = receipt["counterparty"][:255]
+        self._patch([patch])
+        entry["enriched"] = True
+        entry["reference"] = event.reference
+        return "enriched"
+
+    def _on_grab_cancelled(self, event: ep.EmailEvent) -> str:
+        self.state.data["pending_receipts"] = [
+            r for r in self.state.data["pending_receipts"] if not event.reference or r.get("reference") != event.reference
+        ]
+        if event.amount <= 0:
+            return "cancelled_no_amount"
+        entry = self._find_grab_charge(event, before_only=True)
+        if not entry:
+            return "cancelled_not_charged"
+        self._delete([entry["record_id"]])
+        self.state.data["ledger"].remove(entry)
+        return "deleted_cancelled_order"
+
+    # ---- helpers ------------------------------------------------------------------------
+
+    def _grab_category(self, receipt: dict) -> tuple[str | None, list[str]]:
+        service = receipt.get("service")
+        if service == "mart" and any(w in (receipt.get("counterparty") or "").lower() for w in PHARMACY_WORDS):
+            service = "mart_pharmacy"
+        rule = self._grab_rules.get(service) or self._grab_rules["food"]
+        return rule.get("category"), list(rule.get("labels", []))
+
+    def _find_grab_charge(self, event: ep.EmailEvent, before_only: bool = False) -> dict | None:
+        best = None
+        for entry in self.state.data["ledger"]:
+            if entry["kind"] != ep.CARD_CHARGE or entry.get("enriched") or not _is_grab(entry.get("counterparty")):
+                continue
+            if abs(entry["amount"] - event.amount) > 0.005:
+                continue
+            delta = event.occurred_at - parse_timestamp(entry["occurred_at"])
+            lower = timedelta(0) if before_only else -RECEIPT_WINDOW_BEFORE
+            if not lower <= delta <= RECEIPT_WINDOW_AFTER:
+                continue
+            if best is None or abs(delta) < abs(event.occurred_at - parse_timestamp(best["occurred_at"])):
+                best = entry
+        return best
+
+    def _take_pending_receipt(self, event: ep.EmailEvent) -> dict | None:
+        for receipt in self.state.data["pending_receipts"]:
+            delta = parse_timestamp(receipt["occurred_at"]) - event.occurred_at
+            if abs(receipt["amount"] - event.amount) <= 0.005 and -RECEIPT_WINDOW_BEFORE <= delta <= RECEIPT_WINDOW_AFTER:
+                self.state.data["pending_receipts"].remove(receipt)
+                return receipt
+        return None
+
+    def _find_ledger(self, kinds, amount, around, window, counterparty: str | None = None) -> dict | None:
+        for entry in self.state.data["ledger"]:
+            if entry["kind"] not in kinds or abs(entry["amount"] - amount) > 0.005:
+                continue
+            if abs(parse_timestamp(entry["occurred_at"]) - around) > window:
+                continue
+            if counterparty and _first_word(entry.get("counterparty")) != _first_word(counterparty):
+                continue
+            return entry
+        return None
+
+    def _planned_payment_handled(self, event: ep.EmailEvent, account: dict, keyword: str | None = None) -> bool:
+        if self._planned_mode != "notify":
+            return False
+        order = find_planned_payment(self.lookups.standing_orders, account["id"], event, keyword)
+        if not order:
+            return False
+        self._notify(
+            "Wallet: confirm planned payment",
+            f"{event.currency} {event.amount:,.2f} to {event.counterparty} on {event.occurred_at:%b %d} looks like "
+            f"planned payment '{order.get('name')}'. No record was created; confirm the payment in Wallet "
+            "with this amount.",
+        )
+        return True
+
+    def _same_currency(self, event: ep.EmailEvent, account: dict) -> bool:
+        account_currency = account.get("currencyCode") or (account.get("balance") or {}).get("currencyCode") or "PHP"
+        if event.currency == account_currency:
+            return True
+        self._notify(
+            "Wallet import: foreign charge",
+            f"{event.currency} {event.amount:,.2f} at {event.counterparty} on {account.get('name')} was not recorded "
+            f"automatically. Add it in Wallet with the final {account_currency} amount from your MariBank app.",
+        )
+        return False
+
+    def _create_expense(self, event, account, category, labels, counterparty, note) -> str:
+        return self._create(self._record_body(event, account, -event.amount, category, labels, counterparty, note))
+
+    def _record_body(self, event, account, amount, category, labels, counterparty, note) -> dict:
+        body = {
+            "accountId": account["id"],
+            "amount": round(amount, 2),
+            "recordDate": event.occurred_at.isoformat(),
+            "note": _note(note, event.message_id),
+        }
+        category_id = self.lookups.category_id(category)
+        if category_id:
+            body["categoryId"] = category_id
+        label_ids = self.lookups.label_ids(labels)
+        if label_ids:
+            body["labelIds"] = label_ids
+        if counterparty:
+            body["counterParty"] = counterparty[:255]
+        return body
+
+    def _create(self, body: dict) -> str:
+        if self.dry_run:
+            logger.info("[dry run] would create record: %s", body)
+            return f"dry-run-{uuid.uuid4().hex[:12]}"
+        return self._client.create_records([body])[0]["id"]
+
+    def _patch(self, patches: list[dict]) -> None:
+        if self.dry_run:
+            logger.info("[dry run] would update records: %s", patches)
+            return
+        self._client.patch_records(patches)
+
+    def _delete(self, record_ids: list[str]) -> None:
+        if self.dry_run:
+            logger.info("[dry run] would delete records: %s", record_ids)
+            return
+        self._client.delete_records(record_ids)
+
+    def _remember(self, event: ep.EmailEvent, account: dict, record_id: str, enriched: bool = False) -> None:
+        self.state.data["ledger"].append(
+            {
+                "record_id": record_id,
+                "kind": event.kind,
+                "account_id": account["id"],
+                "amount": event.amount,
+                "counterparty": event.counterparty,
+                "occurred_at": event.occurred_at.isoformat(),
+                "message_id": event.message_id,
+                "enriched": enriched,
+            }
+        )
+
+    def _cutoff(self) -> datetime | None:
+        if self._import_since:
+            return parse_timestamp(self._import_since)
+        if self.dry_run:
+            return None
+        live_since = self.state.data.get("live_since")
+        return parse_timestamp(live_since) if live_since else None
+
+    def _mark(self, message_id: str, action: str) -> None:
+        self.state.data["processed"][message_id] = {"at": datetime.now(timezone.utc).isoformat(), "action": action}
+        self.state.save()
+
+    def _log_action(self, event: ep.EmailEvent, action: str) -> None:
+        entry = {
+            "at": event.occurred_at.isoformat(),
+            "kind": event.kind,
+            "action": action,
+            "amount": event.amount,
+            "currency": event.currency,
+            "counterparty": event.counterparty,
+            "dryRun": self.dry_run,
+        }
+        self.recent_actions.appendleft(entry)
+        logger.info("Gmail import: %s %s %.2f %s -> %s", event.kind, event.currency, event.amount, event.counterparty, action)
+
+    def _notify(self, title: str, message: str) -> None:
+        if self.dry_run:
+            message = "[dry run] " + message
+        logger.info("%s: %s", title, message)
+        try:
+            self._notifier.notify(title, message)
+        except Exception as exc:  # noqa: BLE001 - notifications are best effort
+            logger.warning("Could not send notification: %s", exc)
+
+
+# ---- module helpers ---------------------------------------------------------------------
+
+
+def find_planned_payment(orders: list[dict], account_id: str, event: ep.EmailEvent, keyword: str | None = None) -> dict | None:
+    """A planned payment on this account, due near the event, that matches by name or amount."""
+    keyword = (keyword or _first_word(event.counterparty) or "").lower()
+    for order in orders:
+        if order.get("accountId") != account_id or order.get("type") != "expense" or not order.get("dueDate"):
+            continue
+        if not any(abs(due - event.occurred_at) <= PLANNED_WINDOW for due in _due_dates(order)):
+            continue
+        amount = float(order.get("amount") or 0)
+        amount_matches = amount >= 50 and abs(amount - event.amount) <= 0.1 * amount
+        name_matches = bool(keyword) and len(keyword) >= 3 and keyword in (order.get("name") or "").lower()
+        if amount_matches or name_matches:
+            return order
+    return None
+
+
+def _due_dates(order: dict) -> list[datetime]:
+    """The listed due date and the occurrence before it (the one that may be getting paid now)."""
+    due = parse_timestamp(order["dueDate"])
+    rule = dict(part.split("=", 1) for part in (order.get("recurrenceRule") or "").split(";") if "=" in part)
+    interval = int(rule.get("INTERVAL", 1))
+    freq = rule.get("FREQ")
+    previous = None
+    if freq == "DAILY":
+        previous = due - timedelta(days=interval)
+    elif freq == "WEEKLY":
+        previous = due - timedelta(weeks=interval)
+    elif freq == "MONTHLY":
+        previous = _add_months(due, -interval)
+    elif freq == "YEARLY":
+        previous = due.replace(year=due.year - interval)
+    return [due, previous] if previous else [due]
+
+
+def _add_months(value: datetime, months: int) -> datetime:
+    month_index = value.month - 1 + months
+    year, month = value.year + month_index // 12, month_index % 12 + 1
+    for day in (value.day, 30, 29, 28):
+        try:
+            return value.replace(year=year, month=month, day=day)
+        except ValueError:
+            continue
+    raise ValueError("unreachable")
+
+
+def _match_rule(rules: list[dict], text: str | None) -> dict | None:
+    text = (text or "").lower()
+    for rule in rules:
+        if str(rule.get("match", "")).lower() in text and rule.get("match"):
+            return rule
+    return None
+
+
+def _is_grab(counterparty: str | None) -> bool:
+    return bool(re.match(r"grab\b", (counterparty or "").strip().lower()))
+
+
+def _first_word(text: str | None) -> str:
+    match = re.match(r"\s*([A-Za-z0-9]+)", text or "")
+    return match.group(1).lower() if match else ""
+
+
+def _receipt_dict(event: ep.EmailEvent) -> dict:
+    return {
+        "amount": event.amount,
+        "occurred_at": event.occurred_at.isoformat(),
+        "counterparty": event.counterparty,
+        "reference": event.reference,
+        "service": event.details.get("service"),
+        "message_id": event.message_id,
+    }
+
+
+def _grab_note(receipt: dict) -> str:
+    service = {"food": "GrabFood", "mart": "GrabMart", "ride": "GrabCar"}.get(receipt.get("service"), "Grab")
+    return _note(f"{service} {receipt.get('reference') or ''}".strip(), receipt.get("message_id"))
+
+
+def _note(text: str | None, message_id: str | None) -> str:
+    suffix = f"[gmail:{message_id}]" if message_id else ""
+    text = (text or "").strip()
+    if text.endswith(" None"):
+        text = text[: -len(" None")]
+    return f"{text} {suffix}".strip()[:255]

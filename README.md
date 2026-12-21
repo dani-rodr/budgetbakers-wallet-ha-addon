@@ -9,6 +9,8 @@ A lightweight Home Assistant add-on that polls the BudgetBakers Wallet REST API 
 - Configurable polling interval
 - Configurable publish scope
 - Raw retained MQTT topics for accounts and recent transactions
+- Per-account balance sensors using Wallet's own computed balance
+- Optional Gmail import: turns MariBank alerts and Grab receipts into Wallet records (see DOCS.md)
 
 ## Configuration
 
@@ -19,6 +21,18 @@ A lightweight Home Assistant add-on that polls the BudgetBakers Wallet REST API 
 | `mqtt_topic_prefix` | `wallet_budgetbakers` | Base MQTT topic prefix |
 | `recent_transactions_limit` | `10` | Number of recent transactions to publish |
 | `publish` | `accounts,recent_transactions,status` | Select which datasets are published |
+| `balance_overrides` | `[]` | Known balance at a point in time, per account (see DOCS.md) |
+| `gmail_enabled` | `false` | Turn on the Gmail import |
+| `gmail_address` / `gmail_app_password` | | Gmail address and a Google app password |
+| `gmail_label` | `wallet-import` | Label the add-on reads |
+| `gmail_processed_label` | `wallet-imported` | Label processed emails are moved to |
+| `gmail_poll_interval_seconds` | `120` | How often Gmail is checked |
+| `gmail_dry_run` | `true` | Log and show what would be recorded without writing to Wallet |
+| `maribank_credit_account` / `maribank_debit_account` | `Credit Card` / `Maribank` | Wallet account (name or id) for MariCard Credit and Debit |
+| `planned_payment_mode` | `notify` | `notify`: don't record payments that match a planned payment, ask you to confirm it in Wallet instead |
+| `ignore_incoming_from` | `Wise` | Incoming transfers from these senders are skipped |
+| `merchant_rules` / `biller_rules` | | Category and labels by merchant or biller text |
+| `notify_service` | | Optional extra notify service, e.g. `notify.mobile_app_phone` |
 | `log_level` | `info` | Logging level |
 
 ## Entities
@@ -28,8 +42,10 @@ A lightweight Home Assistant add-on that polls the BudgetBakers Wallet REST API 
 - `Accounts Count`
 - `Recent Transactions`
 - `Sync Now` button
+- Per account: `Balance`, `Currency`, `Record Count`, `Last Record Date`, `Archived`
+- `Gmail Import` (when enabled): last poll state, recent actions, pending receipts
 
 ## Notes
 
 - MQTT connection settings are resolved automatically from Home Assistant Supervisor.
-- The add-on publishes recent transactions and account metadata. The Wallet `accounts` responses observed so far did not reliably expose live account balances, so balance sensors are intentionally not created yet.
+- Balances come from Wallet's `balance.rawCurrentBalance` (negative means owed on a credit card); available credit and credit limit are attributes.

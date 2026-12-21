@@ -9,6 +9,8 @@
 - `<prefix>/accounts/summary`
 - `<prefix>/transactions/recent/raw`
 - `<prefix>/transactions/recent/summary`
+- `<prefix>/accounts/<account-id>/summary`
+- `<prefix>/gmail/status`
 - `<prefix>/command/sync`
 
 Publishing `now` to `<prefix>/command/sync` triggers an immediate refresh.
@@ -39,8 +41,63 @@ balance_overrides:
     as_of: "2026-02-26T13:40:25Z"
 ```
 
-The add-on treats each override as the correct balance after all transactions up to `as_of`, then applies only records after that timestamp.
+The add-on treats each override as the correct balance after all transactions up to `as_of`, then applies only records after that timestamp. `as_of` may be a date or an ISO date/time; a time without an offset is treated as UTC. Without an override, the balance is Wallet's own computed balance.
 
-## Limitation
+## Gmail import (MariBank + Grab)
 
-This add-on does not currently create balance entities because the live Wallet account payloads checked during development did not consistently expose a usable current balance field.
+The add-on can read MariBank alert emails and Grab receipts from Gmail and create Wallet records for you.
+
+### Setup
+
+1. Turn on 2-Step Verification for your Google account, then create an app password at <https://myaccount.google.com/apppasswords>.
+2. In Gmail, create a filter for `from:(alerts@maribank.com.ph OR no-reply@grab.com)` that applies the label `wallet-import` (optionally "Skip the Inbox").
+3. Configure the add-on:
+
+```yaml
+gmail_enabled: true
+gmail_address: you@gmail.com
+gmail_app_password: "abcd efgh ijkl mnop"
+gmail_dry_run: true
+maribank_credit_account: Credit Card
+maribank_debit_account: Maribank
+```
+
+4. Watch the **Gmail Import** sensor and the add-on log. In dry run, nothing is written to Wallet; the sensor's `recentActions` shows what would happen.
+5. When it looks right, turn off any other automatic recording for the same accounts (for example Wallet's Google Pay or notification tracking), then set `gmail_dry_run: false`. Emails received before that moment are skipped, so records you already have are not duplicated.
+
+The add-on checks the label every `gmail_poll_interval_seconds` and moves each processed email to `wallet-imported`, so you can delete those whenever you like.
+
+### What gets recorded
+
+| Email | Result |
+|-------|--------|
+| MariCard Credit / Debit transaction | Expense on the credit / debit account. Merchant rules set the category; `GRAB` defaults to Restaurants & fast food with label Grabfood |
+| Grab e-receipt | Updates the matching card record (same amount, up to 12 h later): GrabFood → Restaurants & fast food, GrabMart pharmacy → Health care & doctor, other GrabMart → Groceries, rides → Taxi (label Grabcar). Adds the merchant and booking code |
+| Grab order cancelled | Deletes the matching card record if one was created |
+| Shopee payment | Expense (Shopping, label Shopee); skipped if a card alert for the same amount already recorded it |
+| Bill payment | Expense; `biller_rules` set the category (MERALCO → Energy & utilities) |
+| MariBank / InstaPay transfer sent | Expense on the debit account (label Instapay for InstaPay) |
+| Transfer refunded | Deletes the matching transfer record, or notifies you if none was imported |
+| Transfer received | Income on the debit account, unless the sender matches `ignore_incoming_from` |
+| MariCard Credit bill repayment | Transfer from the debit account to the credit account |
+| Foreign-currency charge | Not recorded; you get a notification to add it with the final PHP amount |
+
+Bill payments, transfers and credit repayments that look like one of your Wallet **planned payments** (same account, due within 10 days, matching name or amount) are not recorded when `planned_payment_mode: notify`. You get a notification to confirm the planned payment in Wallet instead, so it is not counted twice.
+
+The add-on only updates or deletes records it created itself. Its state is kept in `/data/gmail_state.json` (`/data/gmail_state_dry_run.json` in dry run).
+
+### Rules
+
+```yaml
+merchant_rules:
+  - match: REAL-DEBRID
+    category: Software, apps, games
+  - match: GRAB
+    category: Restaurants & fast food
+    labels: Grabfood
+biller_rules:
+  - match: MERALCO
+    category: Energy & utilities
+```
+
+`match` is case-insensitive text found in the merchant or biller name; `labels` is a comma-separated list of Wallet label names. Setting `merchant_rules` replaces the default GRAB rule, so include it if you still want it.

@@ -1,0 +1,307 @@
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from src import email_parsers as ep  # noqa: E402
+from src.importer import EmailImporter, find_planned_payment  # noqa: E402
+from src.wallet_api import WalletResponse  # noqa: E402
+from tests import fixtures as fx  # noqa: E402
+
+T0 = datetime(2026, 12, 20, 12, 36, 58, tzinfo=timezone.utc)
+
+CREDIT = {"id": "acc-credit", "name": "Credit Card", "currencyCode": "PHP"}
+DEBIT = {"id": "acc-debit", "name": "Maribank", "currencyCode": "PHP"}
+CATEGORIES = [
+    {"id": "cat-food", "name": "Restaurants & fast food"},
+    {"id": "cat-health", "name": "Health care & doctor"},
+    {"id": "cat-groceries", "name": "Groceries"},
+    {"id": "cat-taxi", "name": "Taxi"},
+    {"id": "cat-energy", "name": "Energy & utilities"},
+    {"id": "cat-shopping", "name": "Shopping"},
+    {"id": "cat-unknown-income", "name": "Unknown income"},
+]
+LABELS = [
+    {"id": "lab-grabfood", "name": "Grabfood"},
+    {"id": "lab-grabcar", "name": "Grabcar"},
+    {"id": "lab-shopee", "name": "Shopee"},
+    {"id": "lab-instapay", "name": "Instapay"},
+]
+
+
+class FakeWallet:
+    def __init__(self, standing_orders=None):
+        self.created, self.patched, self.deleted = [], [], []
+        self.standing_orders = standing_orders or []
+
+    def fetch_accounts(self):
+        return WalletResponse(payload={"accounts": [CREDIT, DEBIT]}, metadata={})
+
+    def fetch_categories(self):
+        return CATEGORIES
+
+    def fetch_labels(self):
+        return LABELS
+
+    def fetch_standing_orders(self):
+        return self.standing_orders
+
+    def create_records(self, records):
+        self.created.extend(records)
+        return [{"id": f"rec-{len(self.created)}", "success": True}]
+
+    def patch_records(self, records):
+        self.patched.extend(records)
+        return [{"success": True}]
+
+    def delete_records(self, ids):
+        self.deleted.extend(ids)
+        return [{"success": True}]
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.messages = []
+
+    def notify(self, title, message):
+        self.messages.append((title, message))
+
+
+class ParserTests(unittest.TestCase):
+    def parse(self, sender, subject, body):
+        return ep.parse_email(sender, subject, body, T0, "msg")
+
+    def test_card_charges(self):
+        credit = self.parse(fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE)
+        self.assertEqual((credit.kind, credit.card, credit.amount, credit.counterparty), (ep.CARD_CHARGE, "credit", 645.0, "GRAB"))
+        debit = self.parse(fx.MARIBANK, "Successful Debit Card Transaction", fx.DEBIT_CHARGE)
+        self.assertEqual((debit.card, debit.amount), ("debit", 1097.08))
+        foreign = self.parse(fx.MARIBANK, "Successful Debit Card Transaction", fx.DEBIT_FOREIGN)
+        self.assertEqual((foreign.currency, foreign.amount), ("EUR", 16.0))
+
+    def test_maribank_other_alerts(self):
+        self.assertEqual(self.parse(fx.MARIBANK, "Successful Shopee Payment", fx.SHOPEE).amount, 200.0)
+        bill = self.parse(fx.MARIBANK, "Successful Bill Payment to MERALCO", fx.BILL)
+        self.assertEqual((bill.kind, bill.counterparty, bill.reference), (ep.BILL_PAYMENT, "MERALCO", "710000"))
+        out = self.parse(fx.MARIBANK, "Successful MariBank Transfer", fx.TRANSFER_OUT)
+        self.assertEqual((out.kind, out.amount, out.counterparty), (ep.TRANSFER_OUT, 50000.0, "MariBank - 2222"))
+        refund = self.parse(fx.MARIBANK, "Refunded InstaPay Transfer", fx.TRANSFER_REFUND)
+        self.assertEqual((refund.kind, refund.amount), (ep.TRANSFER_REFUND, 363.49))
+        incoming = self.parse(fx.MARIBANK, "MariBank Transfer Notification", fx.TRANSFER_IN_WISE)
+        self.assertEqual((incoming.kind, incoming.counterparty), (ep.TRANSFER_IN, "Wise Pilipinas, Inc. - 3333"))
+        repay = self.parse(fx.MARIBANK, "MariCard Credit Bill Full Repayment", fx.REPAYMENT)
+        self.assertEqual((repay.kind, repay.amount), (ep.CREDIT_REPAYMENT, 39689.94))
+
+    def test_non_transactions_are_ignored(self):
+        self.assertIsNone(self.parse(fx.MARIBANK, "MariCard Credit: Credit Limit Increase request expired", "Dear JUAN"))
+        self.assertIsNone(self.parse(fx.GRAB, "You're on the free trial", "Enjoy great savings"))
+        self.assertIsNone(self.parse("someone@example.com", "Successful Debit Card Transaction", fx.DEBIT_CHARGE))
+
+    def test_grab_receipts(self):
+        food = self.parse(fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT)
+        self.assertEqual(
+            (food.amount, food.details["service"], food.counterparty, food.reference, food.details["card_last4"]),
+            (645.0, "food", "Yabu: House of Katsu - Sample Mall", "A-TESTFOOD0001AV", "1234"),
+        )
+        mart = self.parse(fx.GRAB, "Your Grab E-Receipt", fx.GRABMART_PHARMACY_RECEIPT)
+        self.assertEqual((mart.details["service"], mart.counterparty), ("mart", "Southstar Drug - Sample Branch"))
+        ride = self.parse(fx.GRAB, "Your Grab E-Receipt", fx.GRAB_RIDE_RECEIPT)
+        self.assertEqual((ride.details["service"], ride.amount, ride.details["card_last4"]), ("ride", 1099.0, "1234"))
+        cancelled = self.parse(fx.GRAB, "Sorry your order was cancelled", fx.GRAB_CANCELLED)
+        self.assertEqual((cancelled.kind, cancelled.amount, cancelled.details["charged"]), (ep.GRAB_CANCELLED, 852.0, False))
+
+    def test_html_body(self):
+        text = ep.html_to_text(fx.GRABFOOD_RECEIPT_HTML)
+        food = self.parse(fx.GRAB, "Your Grab E-Receipt", text)
+        self.assertEqual((food.amount, food.counterparty), (645.0, "Yabu: House of Katsu - Sample Mall"))
+        self.assertNotIn("color", text)
+
+
+class ImporterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.wallet = FakeWallet()
+        self.notifier = FakeNotifier()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make(self, **overrides):
+        config = {
+            "gmail_dry_run": False,
+            "maribank_credit_account": "Credit Card",
+            "maribank_debit_account": "Maribank",
+            "gmail_import_since": "2026-01-01T00:00:00Z",
+            **overrides,
+        }
+        importer = EmailImporter(self.wallet, config, self.notifier, state_dir=self.tmp.name)
+        importer.begin_poll(T0)
+        return importer
+
+    def feed(self, importer, sender, subject, body, at, msg_id):
+        return importer.handle(sender, subject, body, at, msg_id)
+
+    def test_grab_charge_then_receipt_enriches_record(self):
+        importer = self.make()
+        self.assertTrue(self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE, T0, "m1"))
+        created = self.wallet.created[0]
+        self.assertEqual((created["accountId"], created["amount"], created["categoryId"]), ("acc-credit", -645.0, "cat-food"))
+        self.assertIn("[gmail:m1]", created["note"])
+
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(minutes=50), "m2")
+        patch = self.wallet.patched[0]
+        self.assertEqual(patch["id"], "rec-1")
+        self.assertEqual((patch["categoryId"], patch["labelIds"]), ("cat-food", ["lab-grabfood"]))
+        self.assertEqual(patch["counterParty"], "Yabu: House of Katsu - Sample Mall")
+        self.assertIn("GrabFood A-TESTFOOD0001AV", patch["note"])
+
+    def test_receipt_before_alert_is_applied_on_create(self):
+        importer = self.make()
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRAB_RIDE_RECEIPT.replace("1,099.00", "645.00"), T0 - timedelta(minutes=5), "m1")
+        self.assertEqual(self.wallet.created, [])
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE, T0, "m2")
+        created = self.wallet.created[0]
+        self.assertEqual((created["categoryId"], created["labelIds"]), ("cat-taxi", ["lab-grabcar"]))
+        self.assertEqual(importer.state.data["pending_receipts"], [])
+
+    def test_pharmacy_grabmart_is_health(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE.replace("645.00", "671.00"), T0, "m1")
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRABMART_PHARMACY_RECEIPT, T0 + timedelta(minutes=30), "m2")
+        self.assertEqual(self.wallet.patched[0]["categoryId"], "cat-health")
+
+    def test_cancelled_grab_order_deletes_record(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE.replace("645.00", "852.00"), T0, "m1")
+        self.feed(importer, fx.GRAB, "Sorry your order was cancelled", fx.GRAB_CANCELLED, T0 + timedelta(minutes=20), "m2")
+        self.assertEqual(self.wallet.deleted, ["rec-1"])
+        self.assertEqual(importer.state.data["processed"]["m2"]["action"], "deleted_cancelled_order")
+
+    def test_cancelled_without_charge_does_nothing(self):
+        importer = self.make()
+        self.feed(importer, fx.GRAB, "Sorry your order was cancelled", fx.GRAB_CANCELLED, T0, "m1")
+        self.assertEqual((self.wallet.created, self.wallet.deleted), ([], []))
+        self.assertEqual(importer.state.data["processed"]["m1"]["action"], "cancelled_not_charged")
+
+    def test_debit_charge_goes_to_debit_account(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Successful Debit Card Transaction", fx.DEBIT_CHARGE, T0, "m1")
+        self.assertEqual((self.wallet.created[0]["accountId"], self.wallet.created[0]["amount"]), ("acc-debit", -1097.08))
+
+    def test_foreign_charge_is_skipped_with_notification(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Successful Debit Card Transaction", fx.DEBIT_FOREIGN, T0, "m1")
+        self.assertEqual(self.wallet.created, [])
+        self.assertIn("EUR 16.00", self.notifier.messages[0][1])
+
+    def test_bill_payment_matching_planned_payment_only_notifies(self):
+        self.wallet.standing_orders = [
+            {
+                "id": "so1",
+                "name": "Water + Remaining Meralco",
+                "accountId": "acc-debit",
+                "amount": 1000,
+                "type": "expense",
+                "dueDate": "2027-01-18T04:00:00.000Z",
+                "recurrenceRule": "FREQ=MONTHLY;WKST=SU",
+            }
+        ]
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Successful Bill Payment to MERALCO", fx.BILL, datetime(2026, 12, 17, 6, 50, tzinfo=timezone.utc), "m1")
+        self.assertEqual(self.wallet.created, [])
+        self.assertIn("Water + Remaining Meralco", self.notifier.messages[0][1])
+
+    def test_bill_payment_without_planned_payment_is_created(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Successful Bill Payment to MERALCO", fx.BILL, T0, "m1")
+        self.assertEqual((self.wallet.created[0]["categoryId"], self.wallet.created[0]["amount"]), ("cat-energy", -363.49))
+
+    def test_placeholder_planned_amount_does_not_match(self):
+        orders = [{"name": "Credit Card Statement", "accountId": "acc-debit", "amount": 1, "type": "expense",
+                   "dueDate": "2027-01-16T04:00:00.000Z", "recurrenceRule": "FREQ=MONTHLY"}]
+        event = ep.parse_email(fx.MARIBANK, "Successful MariBank Transfer", fx.TRANSFER_OUT.replace("50,000.00", "1.00"),
+                               datetime(2026, 12, 15, tzinfo=timezone.utc), "m")
+        self.assertIsNone(find_planned_payment(orders, "acc-debit", event))
+        repay = ep.parse_email(fx.MARIBANK, "MariCard Credit Bill Full Repayment", fx.REPAYMENT,
+                               datetime(2026, 12, 15, tzinfo=timezone.utc), "m")
+        self.assertIsNotNone(find_planned_payment(orders, "acc-debit", repay, keyword="credit card"))
+
+    def test_wise_incoming_ignored_other_incoming_created(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "MariBank Transfer Notification", fx.TRANSFER_IN_WISE, T0, "m1")
+        self.assertEqual(self.wallet.created, [])
+        self.feed(importer, fx.MARIBANK, "MariBank Transfer Notification", fx.TRANSFER_IN_FRIEND, T0, "m2")
+        self.assertEqual((self.wallet.created[0]["amount"], self.wallet.created[0]["categoryId"]), (1500.0, "cat-unknown-income"))
+
+    def test_credit_repayment_creates_paired_transfer(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "MariCard Credit Bill Full Repayment", fx.REPAYMENT, T0, "m1")
+        body = self.wallet.created[0]
+        self.assertEqual((body["accountId"], body["amount"]), ("acc-debit", -39689.94))
+        self.assertEqual(body["transfer"], {"pairingMode": "new", "accountId": "acc-credit"})
+        self.assertNotIn("categoryId", body)
+
+    def test_shopee_payment_and_card_alert_are_not_double_counted(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Successful Shopee Payment", fx.SHOPEE, T0, "m1")
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction",
+                  fx.CREDIT_CHARGE.replace("645.00", "200.00").replace("GRAB", "SHOPEE"), T0 + timedelta(minutes=1), "m2")
+        self.assertEqual(len(self.wallet.created), 1)
+        self.assertEqual(importer.state.data["processed"]["m2"]["action"], "duplicate_of_shopee_payment")
+
+    def test_refunded_transfer_deletes_record(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Successful InstaPay Transfer", fx.INSTAPAY_OUT, T0, "m1")
+        self.assertEqual(self.wallet.created[0]["labelIds"], ["lab-instapay"])
+        self.feed(importer, fx.MARIBANK, "Refunded InstaPay Transfer", fx.TRANSFER_REFUND, T0 + timedelta(hours=2), "m2")
+        self.assertEqual(self.wallet.deleted, ["rec-1"])
+
+    def test_refund_without_record_notifies(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Refunded InstaPay Transfer", fx.TRANSFER_REFUND, T0, "m1")
+        self.assertEqual(self.wallet.deleted, [])
+        self.assertEqual(len(self.notifier.messages), 1)
+
+    def test_dry_run_never_writes(self):
+        importer = self.make(gmail_dry_run=True)
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE, T0, "m1")
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(minutes=50), "m2")
+        self.feed(importer, fx.GRAB, "Sorry your order was cancelled", fx.GRAB_CANCELLED, T0, "m3")
+        self.assertEqual((self.wallet.created, self.wallet.patched, self.wallet.deleted), ([], [], []))
+        self.assertEqual([a["action"] for a in importer.recent_actions], ["cancelled_not_charged", "enriched", "created"])
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp.name, "gmail_state_dry_run.json")))
+
+    def test_live_mode_skips_mail_from_before_going_live(self):
+        importer = self.make(gmail_import_since=None)
+        self.assertEqual(importer.state.data["live_since"], T0.isoformat())
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE, T0 - timedelta(days=1), "m1")
+        self.assertEqual(self.wallet.created, [])
+        self.assertEqual(importer.state.data["processed"]["m1"]["action"], "skipped_before_start")
+
+    def test_same_email_is_processed_once_and_state_survives_restart(self):
+        importer = self.make()
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE, T0, "m1")
+        restarted = self.make()
+        self.assertTrue(self.feed(restarted, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE, T0, "m1"))
+        self.assertEqual(len(self.wallet.created), 1)
+        self.feed(restarted, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(minutes=50), "m2")
+        self.assertEqual(self.wallet.patched[0]["id"], "rec-1")
+
+    def test_failing_write_is_retried_then_given_up(self):
+        importer = self.make()
+
+        def boom(records):
+            raise RuntimeError("API down")
+
+        self.wallet.create_records = boom
+        for _ in range(3):
+            self.assertFalse(self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE, T0, "m1"))
+        self.assertEqual(importer.state.data["processed"]["m1"]["action"], "failed")
+        self.assertIn("failed", self.notifier.messages[-1][0])
+
+
+if __name__ == "__main__":
+    unittest.main()

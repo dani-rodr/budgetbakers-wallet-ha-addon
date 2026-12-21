@@ -7,6 +7,8 @@ from typing import Iterable
 
 import paho.mqtt.client as mqtt
 
+from src import __version__
+
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +22,9 @@ class WalletMqttBridge:
         password: str | None,
         topic_prefix: str,
         publish_targets: Iterable[str],
+        gmail_enabled: bool = False,
     ) -> None:
+        self.gmail_enabled = gmail_enabled
         self.topic_prefix = topic_prefix.strip("/")
         self.publish_targets = {item.lower() for item in publish_targets}
         self.scan_requested = threading.Event()
@@ -39,7 +43,7 @@ class WalletMqttBridge:
             "name": "BudgetBakers Wallet",
             "manufacturer": "BudgetBakers",
             "model": "Wallet REST Add-on",
-            "sw_version": "0.1.0",
+            "sw_version": __version__,
         }
         self._published_account_discovery = set()
 
@@ -138,6 +142,24 @@ class WalletMqttBridge:
                 },
             )
 
+        if self.gmail_enabled:
+            self._publish_discovery(
+                "sensor",
+                "gmail_import",
+                {
+                    "name": "BudgetBakers Wallet Gmail Import",
+                    "unique_id": "budgetbakers_wallet_gmail_import",
+                    "state_topic": self._topic("gmail/status"),
+                    "value_template": "{{ value_json.state }}",
+                    "json_attributes_topic": self._topic("gmail/status"),
+                    "availability_topic": self._topic("availability"),
+                    "payload_available": "online",
+                    "payload_not_available": "offline",
+                    "icon": "mdi:email-sync-outline",
+                    "device": self._device,
+                },
+            )
+
         if "recent_transactions" in self.publish_targets:
             self._publish_discovery(
                 "sensor",
@@ -188,6 +210,9 @@ class WalletMqttBridge:
         }
         self._publish_json(self._topic("accounts/summary"), summary)
 
+    def publish_gmail_status(self, status: dict) -> None:
+        self._publish_json(self._topic("gmail/status"), status)
+
     def publish_transactions(self, payload: dict) -> None:
         self._publish_json(self._topic("transactions/recent/raw"), payload)
         records = payload.get("records", [])
@@ -195,7 +220,7 @@ class WalletMqttBridge:
             "count": len(records),
             "latestRecordDate": max((record.get("recordDate") for record in records if record.get("recordDate")), default=None),
             "latestUpdatedAt": max((record.get("updatedAt") for record in records if record.get("updatedAt")), default=None),
-            "categories": sorted(list({record.get("category", {}).get("name") for record in records if record.get("category", {}).get("name")})),
+            "categories": sorted({(record.get("category") or {}).get("name") for record in records if (record.get("category") or {}).get("name")}),
             "fetchedAt": payload.get("fetchedAt"),
         }
         self._publish_json(self._topic("transactions/recent/summary"), summary)
@@ -210,22 +235,23 @@ class WalletMqttBridge:
         account_topic = self._account_topic(slug)
         base_object_id = f"account_{slug}"
 
-        self._publish_discovery(
-            "sensor",
-            f"{base_object_id}_balance",
-            {
-                "name": f"{name} Balance",
-                "unique_id": f"budgetbakers_wallet_{slug}_balance",
-                "state_topic": account_topic,
-                "value_template": "{{ value_json.balance if value_json.balance is not none else 'unknown' }}",
-                "json_attributes_topic": account_topic,
-                "availability_topic": self._topic("availability"),
-                "payload_available": "online",
-                "payload_not_available": "offline",
-                "icon": "mdi:cash",
-                "device": self._device,
-            },
-        )
+        balance_config = {
+            "name": f"{name} Balance",
+            "unique_id": f"budgetbakers_wallet_{slug}_balance",
+            "state_topic": account_topic,
+            "value_template": "{{ value_json.balance if value_json.balance is not none else None }}",
+            "json_attributes_topic": account_topic,
+            "availability_topic": self._topic("availability"),
+            "payload_available": "online",
+            "payload_not_available": "offline",
+            "icon": "mdi:cash",
+            "device": self._device,
+        }
+        if account.get("currencyCode"):
+            balance_config.update(
+                {"unit_of_measurement": account["currencyCode"], "device_class": "monetary", "state_class": "total"}
+            )
+        self._publish_discovery("sensor", f"{base_object_id}_balance", balance_config)
         self._publish_discovery(
             "sensor",
             f"{base_object_id}_currency",
@@ -233,12 +259,12 @@ class WalletMqttBridge:
                 "name": f"{name} Currency",
                 "unique_id": f"budgetbakers_wallet_{slug}_currency",
                 "state_topic": account_topic,
-                "value_template": "{{ value_json.currencyCode if value_json.currencyCode else 'unknown' }}",
+                "value_template": "{{ value_json.currencyCode if value_json.currencyCode else None }}",
                 "json_attributes_topic": account_topic,
                 "availability_topic": self._topic("availability"),
                 "payload_available": "online",
                 "payload_not_available": "offline",
-                "icon": "mdi:currency-php",
+                "icon": "mdi:cash-multiple",
                 "device": self._device,
             },
         )
@@ -265,7 +291,7 @@ class WalletMqttBridge:
                 "name": f"{name} Last Record Date",
                 "unique_id": f"budgetbakers_wallet_{slug}_last_record_date",
                 "state_topic": account_topic,
-                "value_template": "{{ value_json.lastRecordDate if value_json.lastRecordDate else 'unknown' }}",
+                "value_template": "{{ value_json.lastRecordDate if value_json.lastRecordDate else None }}",
                 "json_attributes_topic": account_topic,
                 "availability_topic": self._topic("availability"),
                 "payload_available": "online",
@@ -310,6 +336,8 @@ class WalletMqttBridge:
         if reason_code == 0:
             self._connected.set()
             client.subscribe(self._topic("command/sync"), qos=1)
+            # The broker publishes our "offline" will on any unclean disconnect, so re-announce on every (re)connect.
+            self.publish_online()
             logger.info("Connected to MQTT broker and subscribed to %s", self._topic("command/sync"))
         else:
             logger.error("MQTT connection failed with reason code %s", reason_code)

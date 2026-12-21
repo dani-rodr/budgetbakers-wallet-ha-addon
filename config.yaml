@@ -1,5 +1,5 @@
 name: BudgetBakers Wallet
-version: "0.1.3"
+version: "0.2.0"
 slug: budgetbakers-wallet
 description: Polls BudgetBakers Wallet REST data and publishes it to Home Assistant via MQTT auto-discovery.
 url: "https://github.com/dani-rodr/budgetbakers-wallet-ha-addon"
@@ -8,6 +8,7 @@ arch:
   - aarch64
   - armv7
 init: false
+homeassistant_api: true
 startup: application
 services:
   - mqtt:want
@@ -21,6 +22,20 @@ options:
     - accounts
     - recent_transactions
     - status
+  gmail_enabled: false
+  gmail_address: ""
+  gmail_app_password: ""
+  gmail_label: wallet-import
+  gmail_processed_label: wallet-imported
+  gmail_poll_interval_seconds: 120
+  gmail_dry_run: true
+  maribank_credit_account: Credit Card
+  maribank_debit_account: Maribank
+  planned_payment_mode: notify
+  ignore_incoming_from:
+    - Wise
+  merchant_rules: []
+  biller_rules: []
   log_level: info
 schema:
   wallet_token: password
@@ -33,5 +48,28 @@ schema:
       starting_balance: float
       as_of: str
   publish:
+    - list(accounts|recent_transactions|status)
+  gmail_enabled: bool
+  gmail_address: str
+  gmail_app_password: password
+  gmail_label: str
+  gmail_processed_label: str
+  gmail_poll_interval_seconds: int(30,3600)
+  gmail_dry_run: bool
+  gmail_import_since: str?
+  maribank_credit_account: str
+  maribank_debit_account: str
+  shopee_payment_account: str?
+  planned_payment_mode: list(notify|create)
+  ignore_incoming_from:
     - str
+  merchant_rules:
+    - match: str
+      category: str?
+      labels: str?
+  biller_rules:
+    - match: str
+      category: str?
+      labels: str?
+  notify_service: str?
   log_level: list(debug|info|warning|error)
