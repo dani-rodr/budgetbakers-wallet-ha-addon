@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- Bill payments (MERALCO, PLDT) are no longer recorded: they are tracked with planned payments in Wallet. Each one sends a notification instead (`bill_payment_notify`, on by default) so an extra payment is not missed. The `biller_rules` option is removed.
+
 ## 0.2.2
 
 - Recognise MariBank bill payment emails whose subject is misspelled ("Successful BiIl Payment to PLDT").

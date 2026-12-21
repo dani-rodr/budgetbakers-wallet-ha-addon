@@ -199,27 +199,20 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual(self.wallet.created, [])
         self.assertIn("EUR 16.00", self.notifier.messages[0][1])
 
-    def test_bill_payment_matching_planned_payment_only_notifies(self):
-        self.wallet.standing_orders = [
-            {
-                "id": "so1",
-                "name": "Water + Remaining Meralco",
-                "accountId": "acc-debit",
-                "amount": 1000,
-                "type": "expense",
-                "dueDate": "2027-01-18T04:00:00.000Z",
-                "recurrenceRule": "FREQ=MONTHLY;WKST=SU",
-            }
-        ]
-        importer = self.make()
-        self.feed(importer, fx.MARIBANK, "Successful Bill Payment to MERALCO", fx.BILL, datetime(2026, 12, 17, 6, 50, tzinfo=timezone.utc), "m1")
-        self.assertEqual(self.wallet.created, [])
-        self.assertIn("Water + Remaining Meralco", self.notifier.messages[0][1])
-
-    def test_bill_payment_without_planned_payment_is_created(self):
+    def test_bill_payments_are_never_recorded_but_notify(self):
         importer = self.make()
         self.feed(importer, fx.MARIBANK, "Successful Bill Payment to MERALCO", fx.BILL, T0, "m1")
-        self.assertEqual((self.wallet.created[0]["categoryId"], self.wallet.created[0]["amount"]), ("cat-energy", -363.49))
+        pldt = fx.BILL.replace("363.49", "2099.00").replace("MERALCO", "PLDT (INTERNET)")
+        self.feed(importer, fx.MARIBANK, "Successful BiIl Payment to PLDT (INTERNET)", pldt, T0, "m2")
+        self.assertEqual(self.wallet.created, [])
+        self.assertEqual([importer.state.data["processed"][m]["action"] for m in ("m1", "m2")], ["bill_notified"] * 2)
+        self.assertIn("MERALCO PHP 363.49", self.notifier.messages[0][1])
+        self.assertIn("PLDT (INTERNET) PHP 2,099.00", self.notifier.messages[1][1])
+
+    def test_bill_notification_can_be_turned_off(self):
+        importer = self.make(bill_payment_notify=False)
+        self.feed(importer, fx.MARIBANK, "Successful Bill Payment to MERALCO", fx.BILL, T0, "m1")
+        self.assertEqual((self.wallet.created, self.notifier.messages), ([], []))
 
     def test_placeholder_planned_amount_does_not_match(self):
         orders = [{"name": "Credit Card Statement", "accountId": "acc-debit", "amount": 1, "type": "expense",

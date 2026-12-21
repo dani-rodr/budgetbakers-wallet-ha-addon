@@ -31,7 +31,8 @@ A lightweight Home Assistant add-on that polls the BudgetBakers Wallet REST API 
 | `maribank_credit_account` / `maribank_debit_account` | `Credit Card` / `Maribank` | Wallet account (name or id) for MariCard Credit and Debit |
 | `planned_payment_mode` | `notify` | `notify`: don't record payments that match a planned payment, ask you to confirm it in Wallet instead |
 | `ignore_incoming_from` | `Wise` | Incoming transfers from these senders are skipped |
-| `merchant_rules` / `biller_rules` | | Category and labels by merchant or biller text |
+| `merchant_rules` | | Category and labels by merchant text |
+| `bill_payment_notify` | `true` | Notify about bill payments (bills are never recorded automatically) |
 | `notify_service` | | Optional extra notify service, e.g. `notify.mobile_app_phone` |
 | `log_level` | `info` | Logging level |
 

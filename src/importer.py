@@ -31,9 +31,6 @@ DEFAULT_GRAB_RULES = {
     "mart": {"category": "Groceries", "labels": ["Grabfood"]},
     "ride": {"category": "Transportation", "labels": ["Grabcar"]},
 }
-DEFAULT_BILLER_RULES = [
-    {"match": "MERALCO", "category": "Energy & utilities", "labels": []},
-]
 
 RECEIPT_WINDOW_BEFORE = timedelta(hours=1)  # receipt email may arrive slightly before the alert
 RECEIPT_WINDOW_AFTER = timedelta(hours=12)
@@ -136,7 +133,7 @@ class EmailImporter:
         self._shopee_account = config.get("shopee_payment_account") or self._credit_account
         # User rules are checked first; the defaults still apply to anything they don't match.
         self._merchant_rules = list(config.get("merchant_rules") or []) + DEFAULT_MERCHANT_RULES
-        self._biller_rules = list(config.get("biller_rules") or []) + DEFAULT_BILLER_RULES
+        self._bill_notify = bool(config.get("bill_payment_notify", True))
         self._grab_rules = {**DEFAULT_GRAB_RULES, **(config.get("grab_rules") or {})}
         self._ignore_incoming = [s.lower() for s in config.get("ignore_incoming_from", ["Wise"])]
         self._planned_mode = config.get("planned_payment_mode", "notify")
@@ -239,15 +236,17 @@ class EmailImporter:
         return "created"
 
     def _on_bill_payment(self, event: ep.EmailEvent) -> str:
-        account = self.lookups.account(self._debit_account)
-        if self._planned_payment_handled(event, account):
-            return "planned_payment_notified"
-        rule = _match_rule(self._biller_rules, event.counterparty) or {}
-        record_id = self._create_expense(
-            event, account, rule.get("category"), rule.get("labels", []), event.counterparty, f"Bill ref {event.reference}"
+        # Bills (MERALCO, PLDT) are tracked with planned payments and envelope accounts in Wallet,
+        # so they are never recorded here; a notification makes sure an extra payment isn't missed.
+        if not self._bill_notify:
+            return "bill_ignored"
+        self._notify(
+            "Wallet: bill paid",
+            f"{event.counterparty} {event.currency} {event.amount:,.2f} paid from MariBank on "
+            f"{event.occurred_at:%b %d} (ref {event.reference}). Bills are not recorded automatically; "
+            "confirm the planned payment or add it in Wallet.",
         )
-        self._remember(event, account, record_id)
-        return "created"
+        return "bill_notified"
 
     def _on_transfer_out(self, event: ep.EmailEvent) -> str:
         account = self.lookups.account(self._debit_account)

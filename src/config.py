@@ -28,7 +28,7 @@ DEFAULT_CONFIG = {
     "planned_payment_mode": "notify",
     "ignore_incoming_from": ["Wise"],
     "merchant_rules": [],
-    "biller_rules": [],
+    "bill_payment_notify": True,
     "notify_service": None,
     "mqtt_host": None,
     "mqtt_port": 1883,
@@ -96,7 +96,7 @@ GMAIL_KEYS = (
     "planned_payment_mode",
     "ignore_incoming_from",
     "merchant_rules",
-    "biller_rules",
+    "bill_payment_notify",
     "notify_service",
 )
 
@@ -114,7 +114,7 @@ def _validate_gmail(config: dict) -> None:
         except ValueError as exc:
             raise RuntimeError("Configuration value 'gmail_import_since' is not an ISO date/time") from exc
     config["gmail_poll_interval_seconds"] = max(30, int(config["gmail_poll_interval_seconds"]))
-    for key in ("merchant_rules", "biller_rules"):
+    for key in ("merchant_rules",):
         for index, rule in enumerate(config[key] or [], start=1):
             if not isinstance(rule, dict) or not rule.get("match"):
                 raise RuntimeError(f"Configuration value '{key}[{index}]' needs a 'match' text")
