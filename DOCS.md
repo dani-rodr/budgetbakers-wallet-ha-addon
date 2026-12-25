@@ -72,8 +72,8 @@ The add-on checks the label every `gmail_poll_interval_seconds` and moves each p
 | Email | Result |
 |-------|--------|
 | MariCard Credit / Debit transaction | Expense on the credit / debit account. Merchant rules set the category; `GRAB` defaults to Restaurants & fast food with label Grabfood |
-| Grab e-receipt | Updates the matching card record (same amount, up to 12 h later): GrabFood → Restaurants & fast food, GrabMart pharmacy → Health care & doctor, other GrabMart → Groceries, rides → Transportation (label Grabcar). Adds the merchant and booking code |
-| Grab order cancelled | Deletes the matching card record if one was created |
+| Grab e-receipt | Updates the matching card record (same amount, up to 12 h later): GrabFood → Restaurants & fast food, GrabMart pharmacy → Health care & doctor, other GrabMart → Groceries, rides → Transportation (label Grabcar). Adds the merchant and booking code. If Grab charged one booking in parts within 2 minutes (e.g. ₱558 + ₱9), they are merged into one record with the receipt total |
+| Grab order cancelled | Deletes the matching card record, or all parts of a split charge, if created |
 | Shopee payment | Expense (Shopping, label Shopee); skipped if a card alert for the same amount already recorded it |
 | Bill payment (MERALCO, PLDT, …) | Not recorded: bills are tracked with planned payments in Wallet. A notification reminds you of each payment (`bill_payment_notify: false` turns it off) |
 | MariBank / InstaPay transfer sent | Expense on the debit account (label Instapay for InstaPay); a transfer to one of your own Wallet accounts becomes a paired transfer |

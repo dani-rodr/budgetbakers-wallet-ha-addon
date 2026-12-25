@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.4
+
+- Grab bookings charged in parts (e.g. ₱558 + ₱9 seconds apart) are now matched to their receipt and merged into one record with the full amount, category, label and booking code. Cancelling such an order deletes every part.
+
 ## 0.2.3
 
 - Bill payments (MERALCO, PLDT) are no longer recorded: they are tracked with planned payments in Wallet. Each one sends a notification instead (`bill_payment_notify`, on by default) so an extra payment is not missed. The `biller_rules` option is removed.

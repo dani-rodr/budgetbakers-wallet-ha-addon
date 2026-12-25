@@ -14,6 +14,7 @@ import re
 import uuid
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from itertools import combinations
 
 from src import email_parsers as ep
 from src.wallet_api import WalletApiClient, parse_timestamp
@@ -34,6 +35,8 @@ DEFAULT_GRAB_RULES = {
 
 RECEIPT_WINDOW_BEFORE = timedelta(hours=1)  # receipt email may arrive slightly before the alert
 RECEIPT_WINDOW_AFTER = timedelta(hours=12)
+SPLIT_CHARGE_WINDOW = timedelta(minutes=2)  # Grab may charge one booking in parts, seconds apart
+MAX_SPLIT_CHARGES = 3
 DUPLICATE_WINDOW = timedelta(minutes=15)
 PLANNED_WINDOW = timedelta(days=10)
 LEDGER_TTL = timedelta(days=14)
@@ -223,7 +226,11 @@ class EmailImporter:
 
         record_id = self._create_expense(event, account, category, labels, counterparty, note)
         self._remember(event, account, record_id, enriched=enriched)
-        return "created_and_enriched" if enriched else "created"
+        if enriched:
+            return "created_and_enriched"
+        if _is_grab(event.counterparty) and self._merge_pending_receipt():
+            return "created_and_merged"
+        return "created"
 
     def _on_shopee_payment(self, event: ep.EmailEvent) -> str:
         account = self.lookups.account(self._shopee_account)
@@ -309,23 +316,13 @@ class EmailImporter:
         return "created_transfer"
 
     def _on_grab_receipt(self, event: ep.EmailEvent) -> str:
-        entry = self._find_grab_charge(event)
         receipt = _receipt_dict(event)
-        if not entry:
+        entries = self._find_grab_charges(event.amount, event.occurred_at)
+        if not entries:
             self.state.data["pending_receipts"].append(receipt)
             return "waiting_for_bank_alert"
-        category, labels = self._grab_category(receipt)
-        patch = {"id": entry["record_id"], "note": _grab_note(receipt)}
-        category_id = self.lookups.category_id(category)
-        if category_id:
-            patch["categoryId"] = category_id
-        patch["labelIds"] = self.lookups.label_ids(labels)
-        if receipt.get("counterparty"):
-            patch["counterParty"] = receipt["counterparty"][:255]
-        self._patch([patch])
-        entry["enriched"] = True
-        entry["reference"] = event.reference
-        return "enriched"
+        self._apply_receipt(entries, receipt)
+        return "enriched" if len(entries) == 1 else "enriched_and_merged"
 
     def _on_grab_cancelled(self, event: ep.EmailEvent) -> str:
         self.state.data["pending_receipts"] = [
@@ -333,11 +330,12 @@ class EmailImporter:
         ]
         if event.amount <= 0:
             return "cancelled_no_amount"
-        entry = self._find_grab_charge(event, before_only=True)
-        if not entry:
+        entries = self._find_grab_charges(event.amount, event.occurred_at, before_only=True)
+        if not entries:
             return "cancelled_not_charged"
-        self._delete([entry["record_id"]])
-        self.state.data["ledger"].remove(entry)
+        self._delete([entry["record_id"] for entry in entries])
+        for entry in entries:
+            self.state.data["ledger"].remove(entry)
         return "deleted_cancelled_order"
 
     # ---- helpers ------------------------------------------------------------------------
@@ -372,20 +370,62 @@ class EmailImporter:
         rule = self._grab_rules.get(service) or self._grab_rules["food"]
         return rule.get("category"), list(rule.get("labels", []))
 
-    def _find_grab_charge(self, event: ep.EmailEvent, before_only: bool = False) -> dict | None:
-        best = None
-        for entry in self.state.data["ledger"]:
-            if entry["kind"] != ep.CARD_CHARGE or entry.get("enriched") or not _is_grab(entry.get("counterparty")):
+    def _find_grab_charges(self, amount: float, at: datetime, before_only: bool = False) -> list[dict]:
+        """The Grab charge for this amount, or the split charges that add up to it (largest first)."""
+        lower = timedelta(0) if before_only else -RECEIPT_WINDOW_BEFORE
+        candidates = [
+            entry
+            for entry in self.state.data["ledger"]
+            if entry["kind"] == ep.CARD_CHARGE
+            and not entry.get("enriched")
+            and _is_grab(entry.get("counterparty"))
+            and lower <= at - parse_timestamp(entry["occurred_at"]) <= RECEIPT_WINDOW_AFTER
+        ]
+
+        def distance(group) -> timedelta:
+            return min(abs(at - parse_timestamp(entry["occurred_at"])) for entry in group)
+
+        for size in range(1, MAX_SPLIT_CHARGES + 1):
+            groups = [g for g in combinations(candidates, size) if _is_split_charge(g) and abs(sum(e["amount"] for e in g) - amount) <= 0.005]
+            if groups:
+                return sorted(min(groups, key=distance), key=lambda entry: entry["amount"], reverse=True)
+        return []
+
+    def _apply_receipt(self, entries: list[dict], receipt: dict) -> None:
+        """Enrich the first record with the receipt; fold any other split charges into it."""
+        main, extra = entries[0], entries[1:]
+        category, labels = self._grab_category(receipt)
+        patch = {"id": main["record_id"], "note": _grab_note(receipt)}
+        category_id = self.lookups.category_id(category)
+        if category_id:
+            patch["categoryId"] = category_id
+        patch["labelIds"] = self.lookups.label_ids(labels)
+        if receipt.get("counterparty"):
+            patch["counterParty"] = receipt["counterparty"][:255]
+        if extra:
+            patch["amount"] = -round(receipt["amount"], 2)
+        # The ledger only changes once both writes succeed, so a failed merge can be retried safely.
+        self._patch([patch])
+        if extra:
+            self._delete([entry["record_id"] for entry in extra])
+            for entry in extra:
+                self.state.data["ledger"].remove(entry)
+        main.update(amount=receipt["amount"], enriched=True, reference=receipt.get("reference"))
+
+    def _merge_pending_receipt(self) -> bool:
+        """Apply a waiting receipt whose last split charge has just arrived."""
+        for receipt in self.state.data["pending_receipts"]:
+            entries = self._find_grab_charges(receipt["amount"], parse_timestamp(receipt["occurred_at"]))
+            if not entries:
                 continue
-            if abs(entry["amount"] - event.amount) > 0.005:
-                continue
-            delta = event.occurred_at - parse_timestamp(entry["occurred_at"])
-            lower = timedelta(0) if before_only else -RECEIPT_WINDOW_BEFORE
-            if not lower <= delta <= RECEIPT_WINDOW_AFTER:
-                continue
-            if best is None or abs(delta) < abs(event.occurred_at - parse_timestamp(best["occurred_at"])):
-                best = entry
-        return best
+            try:
+                self._apply_receipt(entries, receipt)
+            except Exception as exc:  # noqa: BLE001 - the charge is already recorded; failing here would record it twice
+                logger.warning("Could not merge split Grab charges for %s: %s", receipt.get("reference"), exc)
+                return False
+            self.state.data["pending_receipts"].remove(receipt)
+            return True
+        return False
 
     def _take_pending_receipt(self, event: ep.EmailEvent) -> dict | None:
         for receipt in self.state.data["pending_receipts"]:
@@ -590,6 +630,12 @@ def _match_rule(rules: list[dict], text: str | None) -> dict | None:
 
 def _is_grab(counterparty: str | None) -> bool:
     return bool(re.match(r"grab\b", (counterparty or "").strip().lower()))
+
+
+def _is_split_charge(group) -> bool:
+    """One charge, or charges on one account made within moments of each other."""
+    times = [parse_timestamp(entry["occurred_at"]) for entry in group]
+    return max(times) - min(times) <= SPLIT_CHARGE_WINDOW and len({entry["account_id"] for entry in group}) == 1
 
 
 def _first_word(text: str | None) -> str:

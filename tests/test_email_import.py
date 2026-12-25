@@ -182,6 +182,88 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual(self.wallet.deleted, ["rec-1"])
         self.assertEqual(importer.state.data["processed"]["m2"]["action"], "deleted_cancelled_order")
 
+    def charge(self, importer, amount, at, msg_id):
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE.replace("645.00", amount), at, msg_id)
+
+    def ride_receipt(self, importer, amount, at, msg_id):
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRAB_RIDE_RECEIPT.replace("1,099.00", amount), at, msg_id)
+
+    def test_split_ride_charges_are_merged_by_receipt(self):
+        importer = self.make()
+        self.charge(importer, "558.00", T0, "m1")
+        self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m2")
+        self.ride_receipt(importer, "567.00", T0 + timedelta(hours=1), "m3")
+        patch = self.wallet.patched[0]
+        self.assertEqual((patch["id"], patch["amount"]), ("rec-1", -567.0))
+        self.assertEqual((patch["categoryId"], patch["labelIds"]), ("cat-transport", ["lab-grabcar"]))
+        self.assertIn("GrabCar A-TESTRIDE0001AV", patch["note"])
+        self.assertEqual(self.wallet.deleted, ["rec-2"])
+        self.assertEqual([(e["amount"], e["enriched"]) for e in importer.state.data["ledger"]], [(567.0, True)])
+
+    def test_split_charges_after_receipt_are_merged(self):
+        importer = self.make()
+        self.ride_receipt(importer, "567.00", T0 - timedelta(minutes=5), "m1")
+        self.charge(importer, "558.00", T0, "m2")
+        self.assertEqual(self.wallet.patched, [])
+        self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m3")
+        self.assertEqual((self.wallet.patched[0]["amount"], self.wallet.deleted), (-567.0, ["rec-2"]))
+        self.assertEqual(importer.state.data["pending_receipts"], [])
+
+    def test_exact_charge_wins_over_split(self):
+        importer = self.make()
+        self.charge(importer, "558.00", T0, "m1")
+        self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m2")
+        self.charge(importer, "567.00", T0 + timedelta(minutes=1), "m3")
+        self.ride_receipt(importer, "567.00", T0 + timedelta(hours=1), "m4")
+        self.assertEqual((self.wallet.patched[0]["id"], self.wallet.deleted), ("rec-3", []))
+        self.assertNotIn("amount", self.wallet.patched[0])
+
+    def test_charges_far_apart_are_not_merged(self):
+        importer = self.make()
+        self.charge(importer, "558.00", T0, "m1")
+        self.charge(importer, "9.00", T0 + timedelta(minutes=10), "m2")
+        self.ride_receipt(importer, "567.00", T0 + timedelta(hours=1), "m3")
+        self.assertEqual((self.wallet.patched, self.wallet.deleted), ([], []))
+
+    def test_two_split_rides_match_their_own_receipts(self):
+        importer = self.make()
+        later = T0 + timedelta(hours=2, minutes=43)
+        self.charge(importer, "558.00", T0, "m1")
+        self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m2")
+        self.charge(importer, "468.00", later, "m3")
+        self.charge(importer, "9.00", later + timedelta(seconds=7), "m4")
+        self.ride_receipt(importer, "477.00", later + timedelta(hours=1), "m5")
+        self.ride_receipt(importer, "567.00", later + timedelta(hours=1), "m6")
+        self.assertEqual([p["id"] for p in self.wallet.patched], ["rec-3", "rec-1"])
+        self.assertEqual(self.wallet.deleted, ["rec-4", "rec-2"])
+
+    def test_failed_merge_is_retried(self):
+        importer = self.make()
+        self.charge(importer, "558.00", T0, "m1")
+        self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m2")
+        delete = self.wallet.delete_records
+        self.wallet.delete_records = lambda ids: (_ for _ in ()).throw(RuntimeError("API down"))
+        self.ride_receipt(importer, "567.00", T0 + timedelta(hours=1), "m3")
+        self.wallet.delete_records = delete
+        self.ride_receipt(importer, "567.00", T0 + timedelta(hours=1), "m3")
+        self.assertEqual((self.wallet.patched[-1]["amount"], self.wallet.deleted), (-567.0, ["rec-2"]))
+
+    def test_failed_merge_never_records_the_charge_twice(self):
+        importer = self.make()
+        self.ride_receipt(importer, "567.00", T0 - timedelta(minutes=5), "m1")
+        self.charge(importer, "558.00", T0, "m2")
+        self.wallet.delete_records = lambda ids: (_ for _ in ()).throw(RuntimeError("API down"))
+        for _ in range(2):
+            self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m3")
+        self.assertEqual(len(self.wallet.created), 2)
+
+    def test_cancelled_split_order_deletes_every_part(self):
+        importer = self.make()
+        self.charge(importer, "843.00", T0, "m1")
+        self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m2")
+        self.feed(importer, fx.GRAB, "Sorry your order was cancelled", fx.GRAB_CANCELLED, T0 + timedelta(minutes=20), "m3")
+        self.assertEqual((self.wallet.deleted, importer.state.data["ledger"]), (["rec-1", "rec-2"], []))
+
     def test_cancelled_without_charge_does_nothing(self):
         importer = self.make()
         self.feed(importer, fx.GRAB, "Sorry your order was cancelled", fx.GRAB_CANCELLED, T0, "m1")
