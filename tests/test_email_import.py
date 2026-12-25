@@ -221,9 +221,60 @@ class ImporterTests(unittest.TestCase):
     def test_charges_far_apart_are_not_merged(self):
         importer = self.make()
         self.charge(importer, "558.00", T0, "m1")
-        self.charge(importer, "9.00", T0 + timedelta(minutes=10), "m2")
-        self.ride_receipt(importer, "567.00", T0 + timedelta(hours=1), "m3")
+        self.charge(importer, "87.00", T0 + timedelta(minutes=10), "m2")
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(hours=1), "m3")
         self.assertEqual((self.wallet.patched, self.wallet.deleted), ([], []))
+
+    def test_lower_final_fare_uses_receipt_amount(self):
+        importer = self.make()
+        self.charge(importer, "468.00", T0, "m1")
+        self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m2")
+        self.ride_receipt(importer, "450.00", T0 + timedelta(hours=1), "m3")
+        patch = self.wallet.patched[0]
+        self.assertEqual((patch["id"], patch["amount"], patch["categoryId"]), ("rec-1", -450.0, "cat-transport"))
+        self.assertEqual(self.wallet.deleted, ["rec-2"])
+
+    def test_higher_fare_with_top_up_before_receipt(self):
+        importer = self.make()
+        self.charge(importer, "468.00", T0, "m1")
+        self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m2")
+        self.charge(importer, "60.00", T0 + timedelta(minutes=55), "m3")
+        self.ride_receipt(importer, "537.00", T0 + timedelta(hours=1), "m4")
+        self.assertEqual((self.wallet.patched[0]["id"], self.wallet.patched[0]["amount"]), ("rec-1", -537.0))
+        self.assertEqual(sorted(self.wallet.deleted), ["rec-2", "rec-3"])
+
+    def test_higher_fare_with_top_up_after_receipt_is_not_counted_twice(self):
+        importer = self.make()
+        self.charge(importer, "468.00", T0, "m1")
+        self.charge(importer, "9.00", T0 + timedelta(seconds=7), "m2")
+        self.ride_receipt(importer, "537.00", T0 + timedelta(hours=1), "m3")
+        self.assertEqual(self.wallet.patched[0]["amount"], -537.0)
+        self.charge(importer, "60.00", T0 + timedelta(minutes=61), "m4")
+        self.assertEqual(len(self.wallet.created), 2)
+        self.assertEqual(importer.state.data["processed"]["m4"]["action"], "covered_by_ride_receipt")
+        self.charge(importer, "60.00", T0 + timedelta(minutes=70), "m5")
+        self.assertEqual(len(self.wallet.created), 3)
+
+    def test_two_possible_bookings_notify_instead_of_guessing(self):
+        importer = self.make()
+        self.charge(importer, "477.00", T0, "m1")
+        self.charge(importer, "470.00", T0 + timedelta(minutes=30), "m2")
+        self.ride_receipt(importer, "450.00", T0 + timedelta(hours=1), "m3")
+        self.assertEqual((self.wallet.patched, self.wallet.deleted), ([], []))
+        self.assertIn("PHP 477.00 or PHP 470.00", self.notifier.messages[0][1])
+
+    def test_very_different_or_old_charge_is_not_used_for_ride(self):
+        importer = self.make()
+        self.charge(importer, "480.00", T0 - timedelta(hours=5), "m1")
+        self.charge(importer, "900.00", T0, "m2")
+        self.ride_receipt(importer, "450.00", T0 + timedelta(hours=1), "m3")
+        self.assertEqual((self.wallet.patched, self.wallet.deleted), ([], []))
+
+    def test_food_receipt_must_match_exactly(self):
+        importer = self.make()
+        self.charge(importer, "650.00", T0, "m1")
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(hours=1), "m2")
+        self.assertEqual(self.wallet.patched, [])
 
     def test_two_split_rides_match_their_own_receipts(self):
         importer = self.make()

@@ -37,6 +37,9 @@ RECEIPT_WINDOW_BEFORE = timedelta(hours=1)  # receipt email may arrive slightly 
 RECEIPT_WINDOW_AFTER = timedelta(hours=12)
 SPLIT_CHARGE_WINDOW = timedelta(minutes=2)  # Grab may charge one booking in parts, seconds apart
 MAX_SPLIT_CHARGES = 3
+RIDE_CHARGE_WINDOW = timedelta(hours=3)  # booking (and any fare top-up) to ride receipt
+RIDE_FARE_TOLERANCE = 0.20  # how far the final fare may be from what was charged at booking
+TOP_UP_WINDOW = timedelta(hours=3)  # a top-up alert may arrive after the ride receipt
 DUPLICATE_WINDOW = timedelta(minutes=15)
 PLANNED_WINDOW = timedelta(days=10)
 LEDGER_TTL = timedelta(days=14)
@@ -212,6 +215,8 @@ class EmailImporter:
             return "skipped_foreign_currency"
         if self._find_ledger(kinds=[ep.SHOPEE_PAYMENT], amount=event.amount, around=event.occurred_at, window=DUPLICATE_WINDOW):
             return "duplicate_of_shopee_payment"
+        if _is_grab(event.counterparty) and self._covered_by_ride_receipt(event, account):
+            return "covered_by_ride_receipt"
 
         rule = _match_rule(self._merchant_rules, event.counterparty) or {}
         category, labels, counterparty, note = rule.get("category"), rule.get("labels", []), event.counterparty, None
@@ -318,6 +323,18 @@ class EmailImporter:
     def _on_grab_receipt(self, event: ep.EmailEvent) -> str:
         receipt = _receipt_dict(event)
         entries = self._find_grab_charges(event.amount, event.occurred_at)
+        if not entries and receipt["service"] == "ride":
+            bookings = self._find_ride_bookings(event.amount, event.occurred_at)
+            if len(bookings) > 1:
+                totals = " or ".join(f"{event.currency} {_total(booking):,.2f}" for booking in bookings)
+                self._notify(
+                    "Wallet: check Grab ride",
+                    f"The {event.currency} {event.amount:,.2f} ride receipt ({event.reference}) could belong to the charge of "
+                    f"{totals}. Nothing was changed; update the right record in Wallet and delete any cancelled booking.",
+                )
+                self.state.data["pending_receipts"].append(receipt)
+                return "ambiguous_ride_notified"
+            entries = bookings[0] if bookings else []
         if not entries:
             self.state.data["pending_receipts"].append(receipt)
             return "waiting_for_bank_alert"
@@ -391,9 +408,57 @@ class EmailImporter:
                 return sorted(min(groups, key=distance), key=lambda entry: entry["amount"], reverse=True)
         return []
 
+    def _find_ride_bookings(self, amount: float, at: datetime) -> list[list[dict]]:
+        """Bookings a ride receipt may belong to when no charge made at booking matches it exactly.
+
+        The bank alerts show what Grab charged at booking; the receipt has the final fare. Charges that
+        add up to the fare (a later top-up) win; otherwise every booking close to the fare is returned.
+        """
+        candidates = sorted(
+            (
+                entry
+                for entry in self.state.data["ledger"]
+                if entry["kind"] == ep.CARD_CHARGE
+                and not entry.get("enriched")
+                and _is_grab(entry.get("counterparty"))
+                and timedelta(0) <= at - parse_timestamp(entry["occurred_at"]) <= RIDE_CHARGE_WINDOW
+            ),
+            key=lambda entry: entry["occurred_at"],
+        )
+
+        def largest_first(group) -> list[dict]:
+            return sorted(group, key=lambda entry: entry["amount"], reverse=True)
+
+        for size in range(2, MAX_SPLIT_CHARGES + 1):
+            for group in combinations(candidates, size):
+                if len({entry["account_id"] for entry in group}) == 1 and abs(_total(group) - amount) <= 0.005:
+                    return [largest_first(group)]
+
+        bookings: list[list[dict]] = []
+        for entry in candidates:
+            if bookings and _is_split_charge([*bookings[-1], entry]):
+                bookings[-1].append(entry)
+            else:
+                bookings.append([entry])
+        return [largest_first(b) for b in bookings if abs(_total(b) - amount) <= RIDE_FARE_TOLERANCE * amount]
+
+    def _covered_by_ride_receipt(self, event: ep.EmailEvent, account: dict) -> bool:
+        """True for a top-up alert that arrives after the receipt already set the record to the higher fare."""
+        for entry in self.state.data["ledger"]:
+            if (
+                entry.get("top_up_due")
+                and entry["account_id"] == account["id"]
+                and abs(entry["top_up_due"] - event.amount) <= 0.005
+                and abs(event.occurred_at - parse_timestamp(entry["receipt_at"])) <= TOP_UP_WINDOW
+            ):
+                entry["top_up_due"] = 0
+                return True
+        return False
+
     def _apply_receipt(self, entries: list[dict], receipt: dict) -> None:
         """Enrich the first record with the receipt; fold any other split charges into it."""
         main, extra = entries[0], entries[1:]
+        difference = round(receipt["amount"] - _total(entries), 2)
         category, labels = self._grab_category(receipt)
         patch = {"id": main["record_id"], "note": _grab_note(receipt)}
         category_id = self.lookups.category_id(category)
@@ -402,7 +467,7 @@ class EmailImporter:
         patch["labelIds"] = self.lookups.label_ids(labels)
         if receipt.get("counterparty"):
             patch["counterParty"] = receipt["counterparty"][:255]
-        if extra:
+        if extra or difference:
             patch["amount"] = -round(receipt["amount"], 2)
         # The ledger only changes once both writes succeed, so a failed merge can be retried safely.
         self._patch([patch])
@@ -411,6 +476,8 @@ class EmailImporter:
             for entry in extra:
                 self.state.data["ledger"].remove(entry)
         main.update(amount=receipt["amount"], enriched=True, reference=receipt.get("reference"))
+        if difference > 0:
+            main.update(top_up_due=difference, receipt_at=receipt["occurred_at"])
 
     def _merge_pending_receipt(self) -> bool:
         """Apply a waiting receipt whose last split charge has just arrived."""
@@ -630,6 +697,10 @@ def _match_rule(rules: list[dict], text: str | None) -> dict | None:
 
 def _is_grab(counterparty: str | None) -> bool:
     return bool(re.match(r"grab\b", (counterparty or "").strip().lower()))
+
+
+def _total(entries) -> float:
+    return round(sum(entry["amount"] for entry in entries), 2)
 
 
 def _is_split_charge(group) -> bool:

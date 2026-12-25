@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.5
+
+- Grab rides: the receipt fare replaces the amount charged at booking when the final fare is lower or higher (within 20%). Fare top-ups are merged, and one that arrives after the receipt is not recorded twice. If more than one booking could match, a notification is sent instead.
+
 ## 0.2.4
 
 - Grab bookings charged in parts (e.g. ₱558 + ₱9 seconds apart) are now matched to their receipt and merged into one record with the full amount, category, label and booking code. Cancelling such an order deletes every part.
