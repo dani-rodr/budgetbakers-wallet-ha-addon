@@ -60,6 +60,15 @@ class FakeWallet:
         self.patched.extend(records)
         return [{"success": True}]
 
+    def fetch_account_records(self, account_id, start_record_date=None):
+        records = []
+        for index, body in enumerate(self.created, start=1):
+            body = {**body, **{k: v for p in self.patched if p["id"] == f"rec-{index}" for k, v in p.items()}}
+            if body["accountId"] == account_id and f"rec-{index}" not in self.deleted:
+                category = body.get("categoryId", "5c5c32c9-0082-8000-8000-000000000000")
+                records.append({"id": f"rec-{index}", "category": {"id": category}, "labels": [{"id": i} for i in body.get("labelIds", [])]})
+        return WalletResponse(payload={"records": records}, metadata={})
+
     def delete_records(self, ids):
         self.deleted.extend(ids)
         return [{"success": True}]
@@ -489,6 +498,43 @@ class ImporterTests(unittest.TestCase):
     def test_unknown_merchants_use_default_category(self):
         importer = self.make(default_card_category="Restaurants & fast food")
         self.assertEqual(self.merchant_categories(importer, ["HOSSEINS", "BRUNOS GATEWAY"]), ["cat-food"] * 2)
+
+    TRAIN_RULE = {"match": "LRT", "category": "Transportation", "labels": ["Grabcar"]}
+
+    def test_restart_retags_todays_charges_with_new_rules(self):
+        for default in ("Restaurants & fast food", ""):
+            with self.subTest(default=default):
+                self.tearDown()
+                self.setUp()
+                self.merchant_categories(self.make(default_card_category=default), ["LRT2", "HOSSEINS"])
+                self.make(default_card_category=default, merchant_rules=[self.TRAIN_RULE])
+                self.assertEqual(self.wallet.patched, [{"id": "rec-1", "categoryId": "cat-transport", "labelIds": ["lab-grabcar"]}])
+                self.make(default_card_category=default, merchant_rules=[self.TRAIN_RULE])
+                self.assertEqual(len(self.wallet.patched), 1)
+
+    def test_restart_keeps_records_edited_in_wallet(self):
+        self.merchant_categories(self.make(default_card_category="Restaurants & fast food"), ["LRT2"])
+        self.wallet.patch_records([{"id": "rec-1", "categoryId": "cat-shopping"}])
+        self.make(merchant_rules=[self.TRAIN_RULE])
+        self.assertEqual(len(self.wallet.patched), 1)
+
+    def test_restart_keeps_older_and_receipt_matched_records(self):
+        importer = self.make(default_card_category="Restaurants & fast food")
+        body = fx.CREDIT_CHARGE.replace("GRAB", "LRT2")
+        self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", body, T0 - timedelta(days=1), "m1")
+        self.charge(importer, "567.00", T0, "m2")
+        self.ride_receipt(importer, "567.00", T0 + timedelta(hours=1), "m3")
+        self.make(merchant_rules=[self.TRAIN_RULE, {"match": "GRAB", "category": "Shopping", "labels": []}])
+        self.assertEqual([p["id"] for p in self.wallet.patched], ["rec-2"])
+        self.assertEqual(self.wallet.patched[0]["categoryId"], "cat-transport")
+
+    def test_failed_retag_is_retried_on_next_poll(self):
+        self.merchant_categories(self.make(default_card_category="Restaurants & fast food"), ["LRT2"])
+        patch, self.wallet.patch_records = self.wallet.patch_records, lambda records: (_ for _ in ()).throw(RuntimeError("API down"))
+        importer = self.make(merchant_rules=[self.TRAIN_RULE])
+        self.wallet.patch_records = patch
+        importer.begin_poll(T0)
+        self.assertEqual([p["categoryId"] for p in self.wallet.patched], ["cat-transport"])
 
     def test_merchant_rule_validation(self):
         rule = {"pattern": r"\bMRT", "labels": "Train, Commute"}

@@ -151,6 +151,7 @@ class EmailImporter:
         filename = "gmail_state_dry_run.json" if self.dry_run else "gmail_state.json"
         self.state = ImportState(os.path.join(state_dir, filename))
         self.recent_actions: deque[dict] = deque(maxlen=25)
+        self._retag_done = False
 
     # ---- entry points -------------------------------------------------------------------
 
@@ -161,6 +162,8 @@ class EmailImporter:
         if not self.dry_run and not self.state.data.get("live_since"):
             self.state.data["live_since"] = now.isoformat()
             logger.info("Gmail import is live from %s; older emails are skipped", now.isoformat())
+        if not self._retag_done:
+            self._retag_todays_charges(now)
         self.state.save()
 
     def handle(self, sender: str, subject: str, body_text: str, received_at: datetime, message_id: str) -> bool:
@@ -221,9 +224,8 @@ class EmailImporter:
         if _is_grab(event.counterparty) and self._covered_by_ride_receipt(event, account):
             return "covered_by_ride_receipt"
 
-        rule = _match_rule(self._merchant_rules, event.counterparty) or {}
-        category = rule.get("category") or self._default_card_category
-        labels, counterparty, note = rule.get("labels", []), event.counterparty, None
+        category, labels = self._merchant_tag(event.counterparty)
+        counterparty, note = event.counterparty, None
         enriched = False
         if _is_grab(event.counterparty):
             receipt = self._take_pending_receipt(event)
@@ -234,7 +236,7 @@ class EmailImporter:
                 enriched = True
 
         record_id = self._create_expense(event, account, category, labels, counterparty, note)
-        self._remember(event, account, record_id, enriched=enriched)
+        self._remember(event, account, record_id, enriched=enriched, tag=self._tag_ids(category, labels))
         if enriched:
             return "created_and_enriched"
         if _is_grab(event.counterparty) and self._merge_pending_receipt():
@@ -383,6 +385,50 @@ class EmailImporter:
         record_id = self._create(body)
         self._remember(event, account, record_id)
         return f"created_transfer_{'from' if amount > 0 else 'to'}_{other.get('name')}"
+
+    def _merchant_tag(self, merchant: str | None) -> tuple[str | None, list[str]]:
+        rule = _match_rule(self._merchant_rules, merchant) or {}
+        return rule.get("category") or self._default_card_category, rule.get("labels") or []
+
+    def _tag_ids(self, category: str | None, labels: list[str]) -> dict:
+        return {"categoryId": self.lookups.category_id(category), "labelIds": self.lookups.label_ids(labels)}
+
+    def _retag_todays_charges(self, now: datetime) -> None:
+        """After a start, apply the current merchant rules to today's card charges.
+
+        Records edited in Wallet, and Grab charges already matched to a receipt, are left alone.
+        """
+        today = now.astimezone().date()
+        changes = {}
+        for entry in self.state.data["ledger"]:
+            if entry["kind"] != ep.CARD_CHARGE or entry.get("enriched") or not entry.get("tag"):
+                continue
+            if parse_timestamp(entry["occurred_at"]).astimezone().date() != today:
+                continue
+            tag = self._tag_ids(*self._merchant_tag(entry["counterparty"]))
+            if tag["categoryId"] and tag != entry["tag"]:
+                changes[entry["record_id"]] = (entry, tag)
+
+        try:
+            if changes and not self.dry_run:
+                self._apply_retags(changes)
+            self._retag_done = True
+        except Exception as exc:  # noqa: BLE001 - retried on the next poll; must not stop the import
+            logger.warning("Could not re-tag today's charges: %s", exc)
+
+    def _apply_retags(self, changes: dict[str, tuple[dict, dict]]) -> None:
+        start = min(entry["occurred_at"] for entry, _ in changes.values())
+        for account_id in {entry["account_id"] for entry, _ in changes.values()}:
+            for record in self._client.fetch_account_records(account_id, start).payload["records"]:
+                if record["id"] not in changes:
+                    continue
+                entry, tag = changes[record["id"]]
+                if not _has_tag(record, entry["tag"]):
+                    logger.info("Not re-tagging %s: it was edited in Wallet", entry["counterparty"])
+                    continue
+                self._patch([{"id": record["id"], **tag}])
+                entry["tag"] = tag
+                logger.info("Re-tagged %s %.2f with the current merchant rules", entry["counterparty"], entry["amount"])
 
     def _grab_category(self, receipt: dict) -> tuple[str | None, list[str]]:
         service = receipt.get("service")
@@ -573,7 +619,7 @@ class EmailImporter:
             return
         self._client.delete_records(record_ids)
 
-    def _remember(self, event: ep.EmailEvent, account: dict, record_id: str, enriched: bool = False) -> None:
+    def _remember(self, event: ep.EmailEvent, account: dict, record_id: str, enriched: bool = False, tag: dict | None = None) -> None:
         self.state.data["ledger"].append(
             {
                 "record_id": record_id,
@@ -584,6 +630,7 @@ class EmailImporter:
                 "occurred_at": event.occurred_at.isoformat(),
                 "message_id": event.message_id,
                 "enriched": enriched,
+                "tag": tag,  # what the merchant rules set, to tell later whether the record was edited
             }
         )
 
@@ -626,6 +673,7 @@ class EmailImporter:
 
 
 TRANSFER_CATEGORY_ID = "5c5c4e21-00c8-8000-8000-000000000000"
+UNKNOWN_EXPENSE_ID = "5c5c32c9-0082-8000-8000-000000000000"  # what Wallet sets when no category is given
 
 
 def find_planned_payment(
@@ -693,6 +741,12 @@ def _match_rule(rules: list[dict], text: str | None) -> dict | None:
         if rule.get("pattern") and re.search(rule["pattern"], text, re.IGNORECASE):
             return rule
     return None
+
+
+def _has_tag(record: dict, tag: dict) -> bool:
+    category_id = (record.get("category") or {}).get("id")
+    label_ids = {label["id"] for label in record.get("labels") or []}
+    return category_id == (tag["categoryId"] or UNKNOWN_EXPENSE_ID) and label_ids == set(tag["labelIds"])
 
 
 def _is_grab(counterparty: str | None) -> bool:

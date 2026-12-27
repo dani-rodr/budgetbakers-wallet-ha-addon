@@ -101,7 +101,7 @@ merchant_rules:
     labels: Coffee, Treats
 ```
 
-Each rule needs `match` or `pattern`; both ignore upper and lower case. `match` is text found anywhere in the merchant name. `pattern` is a regular expression for when plain text matches too much: the one above finds LRT2, LRT-1 and MRT3 but not HYPERMRT. Put patterns in single quotes. `labels` is a comma-separated list of Wallet label names. Your rules are checked first; the built-in GRAB rule still applies to anything they don't match. Any other card charge gets `default_card_category` (Restaurants & fast food); leave it empty to keep those uncategorised. Restart the add-on after changing rules.
+Each rule needs `match` or `pattern`; both ignore upper and lower case. `match` is text found anywhere in the merchant name. `pattern` is a regular expression for when plain text matches too much: the one above finds LRT2, LRT-1 and MRT3 but not HYPERMRT. Put patterns in single quotes. `labels` is a comma-separated list of Wallet label names. Your rules are checked first; the built-in GRAB rule still applies to anything they don't match. Any other card charge gets `default_card_category` (Restaurants & fast food); leave it empty to keep those uncategorised. Restart the add-on after changing rules: today's card charges are then re-tagged, unless you edited them in Wallet or a Grab receipt already set them. Older records stay as they are.
 
 ### Not covered by email
 

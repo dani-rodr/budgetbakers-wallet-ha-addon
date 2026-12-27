@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.8
+
+- After a restart, today's card charges are re-tagged with the current `merchant_rules`. Records you edited in Wallet and Grab charges already matched to a receipt are left alone.
+
 ## 0.2.7
 
 - `merchant_rules` accept a `pattern` (regular expression) as well as `match`.

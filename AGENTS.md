@@ -21,7 +21,7 @@ merchant_rules:
 - Use the merchant name exactly as it appears in the bank alert or the add-on log (`Gmail import: card_charge ...`).
 - `category` and `labels` must be names that exist in Wallet.
 - Rules are checked in order and the first hit wins. Unmatched card charges get `default_card_category`.
-- Rules affect new charges only; correct existing records in Wallet.
+- On restart, rules are applied to new charges and to today's card charges that nobody edited in Wallet. Correct older records in Wallet.
 - Never print or commit `wallet_token` or `gmail_app_password`.
 
 Change the code only for new behaviour, such as a new email type or a different way of matching receipts.
