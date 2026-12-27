@@ -222,7 +222,7 @@ class ImporterTests(unittest.TestCase):
         importer = self.make()
         self.charge(importer, "558.00", T0, "m1")
         self.charge(importer, "87.00", T0 + timedelta(minutes=10), "m2")
-        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(hours=1), "m3")
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(hours=5), "m3")
         self.assertEqual((self.wallet.patched, self.wallet.deleted), ([], []))
 
     def test_lower_final_fare_uses_receipt_amount(self):
@@ -269,6 +269,15 @@ class ImporterTests(unittest.TestCase):
         self.charge(importer, "900.00", T0, "m2")
         self.ride_receipt(importer, "450.00", T0 + timedelta(hours=1), "m3")
         self.assertEqual((self.wallet.patched, self.wallet.deleted), ([], []))
+
+    def test_food_order_charged_an_hour_apart_is_merged(self):
+        importer = self.make()
+        self.charge(importer, "415.00", T0, "m1")
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(minutes=73), "m2")
+        self.assertEqual(importer.state.data["processed"]["m2"]["action"], "waiting_for_bank_alert")
+        self.charge(importer, "230.00", T0 + timedelta(minutes=74), "m3")
+        self.assertEqual((self.wallet.patched[0]["id"], self.wallet.patched[0]["amount"]), ("rec-1", -645.0))
+        self.assertEqual(self.wallet.deleted, ["rec-2"])
 
     def test_food_receipt_must_match_exactly(self):
         importer = self.make()

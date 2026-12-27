@@ -39,7 +39,8 @@ RECEIPT_WINDOW_BEFORE = timedelta(hours=1)  # receipt email may arrive slightly 
 RECEIPT_WINDOW_AFTER = timedelta(hours=12)
 SPLIT_CHARGE_WINDOW = timedelta(minutes=2)  # Grab may charge one booking in parts, seconds apart
 MAX_SPLIT_CHARGES = 3
-RIDE_CHARGE_WINDOW = timedelta(hours=3)  # booking (and any fare top-up) to ride receipt
+SPREAD_CHARGE_WINDOW = timedelta(hours=3)  # parts charged further apart must add up to the receipt exactly
+RIDE_CHARGE_WINDOW = timedelta(hours=3)  # booking to ride receipt
 RIDE_FARE_TOLERANCE = 0.20  # how far the final fare may be from what was charged at booking
 TOP_UP_WINDOW = timedelta(hours=3)  # a top-up alert may arrive after the ride receipt
 DUPLICATE_WINDOW = timedelta(minutes=15)
@@ -410,13 +411,22 @@ class EmailImporter:
             groups = [g for g in combinations(candidates, size) if _is_split_charge(g) and abs(sum(e["amount"] for e in g) - amount) <= 0.005]
             if groups:
                 return sorted(min(groups, key=distance), key=lambda entry: entry["amount"], reverse=True)
+        if before_only:
+            return []
+
+        # Parts charged further apart: an order that was added to, or a fare top-up.
+        recent = [e for e in candidates if at - parse_timestamp(e["occurred_at"]) <= SPREAD_CHARGE_WINDOW]
+        for size in range(2, MAX_SPLIT_CHARGES + 1):
+            for group in combinations(recent, size):
+                if len({e["account_id"] for e in group}) == 1 and abs(_total(group) - amount) <= 0.005:
+                    return sorted(group, key=lambda entry: entry["amount"], reverse=True)
         return []
 
     def _find_ride_bookings(self, amount: float, at: datetime) -> list[list[dict]]:
         """Bookings a ride receipt may belong to when no charge made at booking matches it exactly.
 
-        The bank alerts show what Grab charged at booking; the receipt has the final fare. Charges that
-        add up to the fare (a later top-up) win; otherwise every booking close to the fare is returned.
+        The bank alerts show what Grab charged at booking; the receipt has the final fare, so every
+        booking close to the fare is returned.
         """
         candidates = sorted(
             (
@@ -432,11 +442,6 @@ class EmailImporter:
 
         def largest_first(group) -> list[dict]:
             return sorted(group, key=lambda entry: entry["amount"], reverse=True)
-
-        for size in range(2, MAX_SPLIT_CHARGES + 1):
-            for group in combinations(candidates, size):
-                if len({entry["account_id"] for entry in group}) == 1 and abs(_total(group) - amount) <= 0.005:
-                    return [largest_first(group)]
 
         bookings: list[list[dict]] = []
         for entry in candidates:

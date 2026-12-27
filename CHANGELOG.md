@@ -3,6 +3,7 @@
 ## 0.2.6
 
 - Card charges from unknown merchants default to Restaurants & fast food (`default_card_category`).
+- Any Grab receipt is matched to charges that add up to it exactly within 3 hours, e.g. ₱632 + ₱230 for one ₱862 order.
 - LRT and MRT fares are recorded as Transportation.
 
 ## 0.2.5
