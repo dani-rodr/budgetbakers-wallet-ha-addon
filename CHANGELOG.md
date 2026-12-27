@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.9
+
+- Grab rides booked with several car types: when the receipt matches the cheaper car, the unused top-up charge made seconds later (e.g. ₱491 + ₱257, receipt ₱491) is removed instead of staying as food.
+
 ## 0.2.8
 
 - After a restart, today's card charges are re-tagged with the current `merchant_rules`. Records you edited in Wallet and Grab charges already matched to a receipt are left alone.

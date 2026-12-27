@@ -40,6 +40,9 @@ RECEIPT_WINDOW_AFTER = timedelta(hours=12)
 SPLIT_CHARGE_WINDOW = timedelta(minutes=2)  # Grab may charge one booking in parts, seconds apart
 MAX_SPLIT_CHARGES = 3
 SPREAD_CHARGE_WINDOW = timedelta(hours=3)  # parts charged further apart must add up to the receipt exactly
+# Booking several car types at once is charged as the cheaper fare plus a top-up to the dearer one,
+# seconds apart. The receipt only has the fare of the car that came, so the top-up may be unused.
+RIDE_TOP_UP_WINDOW = timedelta(seconds=30)
 RIDE_CHARGE_WINDOW = timedelta(hours=3)  # booking to ride receipt
 RIDE_FARE_TOLERANCE = 0.20  # how far the final fare may be from what was charged at booking
 TOP_UP_WINDOW = timedelta(hours=3)  # a top-up alert may arrive after the ride receipt
@@ -344,6 +347,8 @@ class EmailImporter:
         if not entries:
             self.state.data["pending_receipts"].append(receipt)
             return "waiting_for_bank_alert"
+        if receipt["service"] == "ride":
+            entries = entries + self._booked_together(entries)
         self._apply_receipt(entries, receipt)
         return "enriched" if len(entries) == 1 else "enriched_and_merged"
 
@@ -475,15 +480,25 @@ class EmailImporter:
         """Bookings a ride receipt may belong to when no charge matches it exactly.
 
         The bank alerts show what Grab charged at booking; the receipt has the final fare, so every
-        booking close to the fare is returned.
+        booking close to the fare, with or without its top-up, is returned.
         """
+
+        def near_fare(charged: float) -> bool:
+            return abs(charged - amount) <= RIDE_FARE_TOLERANCE * amount
+
         bookings: list[list[dict]] = []
         for entry in self._open_grab_charges(at, RIDE_CHARGE_WINDOW, timedelta(0)):
-            if bookings and _is_one_booking([*bookings[-1], entry], SPLIT_CHARGE_WINDOW):
+            if bookings and _is_one_booking([*bookings[-1], entry], RIDE_TOP_UP_WINDOW):
                 bookings[-1].append(entry)
             else:
                 bookings.append([entry])
-        return [_largest_first(b) for b in bookings if abs(_total(b) - amount) <= RIDE_FARE_TOLERANCE * amount]
+        return [_largest_first(b) for b in bookings if near_fare(_total(b)) or any(near_fare(entry["amount"]) for entry in b)]
+
+    def _booked_together(self, entries: list[dict]) -> list[dict]:
+        """Other open Grab charges made within seconds of a ride's charges: top-ups the final fare didn't use."""
+        at = parse_timestamp(entries[0]["occurred_at"])
+        nearby = self._open_grab_charges(at, RIDE_TOP_UP_WINDOW, -RIDE_TOP_UP_WINDOW)
+        return [entry for entry in nearby if entry not in entries and entry["account_id"] == entries[0]["account_id"]]
 
     def _covered_by_ride_receipt(self, event: ep.EmailEvent, account: dict) -> bool:
         """True for a top-up alert that arrives after the receipt already set the record to the higher fare."""

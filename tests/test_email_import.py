@@ -244,6 +244,32 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual((patch["id"], patch["amount"], patch["categoryId"]), ("rec-1", -450.0, "cat-transport"))
         self.assertEqual(self.wallet.deleted, ["rec-2"])
 
+    def test_unused_top_up_for_bigger_car_is_removed(self):
+        for fare in ("491.00", "480.00"):
+            with self.subTest(fare=fare):
+                self.tearDown()
+                self.setUp()
+                importer = self.make()
+                self.charge(importer, "491.00", T0, "m1")
+                self.charge(importer, "257.00", T0 + timedelta(seconds=7), "m2")
+                self.ride_receipt(importer, fare, T0 + timedelta(minutes=82), "m3")
+                self.assertEqual((self.wallet.patched[0]["id"], self.wallet.patched[0]["amount"]), ("rec-1", -float(fare)))
+                self.assertEqual(self.wallet.deleted, ["rec-2"])
+
+    def test_separate_order_soon_after_ride_booking_is_kept(self):
+        importer = self.make()
+        self.charge(importer, "491.00", T0, "m1")
+        self.charge(importer, "257.00", T0 + timedelta(seconds=60), "m2")
+        self.ride_receipt(importer, "491.00", T0 + timedelta(minutes=82), "m3")
+        self.assertEqual(self.wallet.deleted, [])
+
+    def test_food_receipt_never_removes_a_nearby_charge(self):
+        importer = self.make()
+        self.charge(importer, "645.00", T0, "m1")
+        self.charge(importer, "257.00", T0 + timedelta(seconds=7), "m2")
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", fx.GRABFOOD_RECEIPT, T0 + timedelta(hours=1), "m3")
+        self.assertEqual(self.wallet.deleted, [])
+
     def test_higher_fare_with_top_up_before_receipt(self):
         importer = self.make()
         self.charge(importer, "468.00", T0, "m1")
