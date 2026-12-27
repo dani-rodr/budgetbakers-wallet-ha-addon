@@ -24,6 +24,7 @@ CATEGORIES = [
     {"id": "cat-transport", "name": "Transportation"},
     {"id": "cat-energy", "name": "Energy & utilities"},
     {"id": "cat-shopping", "name": "Shopping"},
+    {"id": "cat-wellness", "name": "Wellness & beauty"},
     {"id": "cat-unknown-income", "name": "Unknown income"},
 ]
 LABELS = [
@@ -478,6 +479,9 @@ class ImporterTests(unittest.TestCase):
     def test_trains_are_transportation(self):
         names = ["LRT2", "LRT-1", "LRT 1", "MRT3", "MRT-3", "DOTR MRT3", "LRTA", "LRMC"]
         self.assertEqual(self.merchant_categories(self.make(), names), ["cat-transport"] * len(names))
+
+    def test_brunos_is_wellness(self):
+        self.assertEqual(self.merchant_categories(self.make(), ["BRUNOS GATEWAY"]), ["cat-wellness"])
 
     def test_unknown_merchants_use_default_category(self):
         importer = self.make(default_card_category="Restaurants & fast food")

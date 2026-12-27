@@ -97,7 +97,7 @@ merchant_rules:
     labels: Grabfood
 ```
 
-`match` is case-insensitive text found in the merchant name; `labels` is a comma-separated list of Wallet label names. Your rules are checked first; the built-in rules (GRAB, and LRT/MRT → Transportation) still apply to anything they don't match. Any other card charge gets `default_card_category` (Restaurants & fast food); leave it empty to keep those uncategorised.
+`match` is case-insensitive text found in the merchant name; `labels` is a comma-separated list of Wallet label names. Your rules are checked first; the built-in rules (GRAB, LRT/MRT → Transportation, BRUNOS → Wellness & beauty) still apply to anything they don't match. Any other card charge gets `default_card_category` (Restaurants & fast food); leave it empty to keep those uncategorised.
 
 ### Not covered by email
 

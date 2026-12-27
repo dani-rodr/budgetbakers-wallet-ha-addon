@@ -25,6 +25,7 @@ PHARMACY_WORDS = ("drug", "pharma", "botika", "medic", "southstar", "mercury", "
 
 DEFAULT_MERCHANT_RULES = [
     {"match": "GRAB", "category": "Restaurants & fast food", "labels": ["Grabfood"]},
+    {"match": "BRUNOS", "category": "Wellness & beauty"},
     # LRT2, LRT-1, LRT 1, MRT3, DOTR MRT-3, LRTA, LRMC (LRT-1 operator); not e.g. SMRT or HYPERMRT
     {"pattern": r"(?<![a-z])(?:[lm]rt|lrta|lrmc)(?![a-z])|\b(?:light|metro) rail\b", "category": "Transportation"},
 ]
