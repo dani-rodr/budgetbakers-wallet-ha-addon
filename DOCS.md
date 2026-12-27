@@ -78,7 +78,7 @@ The add-on checks the label every `gmail_poll_interval_seconds` and moves each p
 | Bill payment (MERALCO, PLDT, …) | Not recorded: bills are tracked with planned payments in Wallet. A notification reminds you of each payment (`bill_payment_notify: false` turns it off) |
 | MariBank / InstaPay transfer sent | Expense on the debit account (label Instapay for InstaPay); a transfer to one of your own Wallet accounts becomes a paired transfer |
 | Transfer refunded | Deletes the matching transfer record, or notifies you if none was imported |
-| Transfer received | Income on the debit account, unless the sender matches `ignore_incoming_from`. From one of your own Wallet accounts (matched by the last 4 digits of its bank account number, e.g. `BPI - 5829`) it becomes a paired transfer |
+| Transfer received | Income on the debit account, unless the sender matches `ignore_incoming_from`. From one of your own Wallet accounts (matched by the last 4 digits of its bank account number, e.g. `BPI - 1234`) it becomes a paired transfer |
 | MariCard Credit bill repayment | Transfer from the debit account to the credit account |
 | Foreign-currency charge | Not recorded; you get a notification to add it with the final PHP amount |
 
@@ -92,12 +92,16 @@ The add-on only updates or deletes records it created itself. Its state is kept 
 merchant_rules:
   - match: REAL-DEBRID
     category: Software, apps, games
-  - match: GRAB
-    category: Restaurants & fast food
-    labels: Grabfood
+  - match: BRUNOS
+    category: Wellness & beauty
+  - pattern: '\b(LRT|MRT)(\b|\d)'
+    category: Transportation
+  - match: STARBUCKS
+    category: Bar, cafe
+    labels: Coffee, Treats
 ```
 
-`match` is case-insensitive text found in the merchant name; `labels` is a comma-separated list of Wallet label names. Your rules are checked first; the built-in rules (GRAB, LRT/MRT → Transportation, BRUNOS → Wellness & beauty) still apply to anything they don't match. Any other card charge gets `default_card_category` (Restaurants & fast food); leave it empty to keep those uncategorised.
+Each rule needs `match` or `pattern`; both ignore upper and lower case. `match` is text found anywhere in the merchant name. `pattern` is a regular expression for when plain text matches too much: the one above finds LRT2, LRT-1 and MRT3 but not HYPERMRT. Put patterns in single quotes. `labels` is a comma-separated list of Wallet label names. Your rules are checked first; the built-in GRAB rule still applies to anything they don't match. Any other card charge gets `default_card_category` (Restaurants & fast food); leave it empty to keep those uncategorised. Restart the add-on after changing rules.
 
 ### Not covered by email
 

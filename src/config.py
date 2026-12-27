@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import urllib.request
 
 from src.wallet_api import parse_timestamp
@@ -116,12 +117,19 @@ def _validate_gmail(config: dict) -> None:
         except ValueError as exc:
             raise RuntimeError("Configuration value 'gmail_import_since' is not an ISO date/time") from exc
     config["gmail_poll_interval_seconds"] = max(30, int(config["gmail_poll_interval_seconds"]))
-    for key in ("merchant_rules",):
-        for index, rule in enumerate(config[key] or [], start=1):
-            if not isinstance(rule, dict) or not rule.get("match"):
-                raise RuntimeError(f"Configuration value '{key}[{index}]' needs a 'match' text")
-            labels = rule.get("labels") or []
-            rule["labels"] = [part.strip() for part in labels.split(",") if part.strip()] if isinstance(labels, str) else list(labels)
+    for index, rule in enumerate(config["merchant_rules"] or [], start=1):
+        _validate_merchant_rule(rule, f"merchant_rules[{index}]")
+
+
+def _validate_merchant_rule(rule: dict, name: str) -> None:
+    if not isinstance(rule, dict) or not (rule.get("match") or rule.get("pattern")):
+        raise RuntimeError(f"Configuration value '{name}' needs a 'match' text or a 'pattern'")
+    try:
+        re.compile(rule.get("pattern") or "")
+    except re.error as exc:
+        raise RuntimeError(f"Configuration value '{name}' has an invalid 'pattern': {exc}") from exc
+    labels = rule.get("labels") or []
+    rule["labels"] = [part.strip() for part in labels.split(",") if part.strip()] if isinstance(labels, str) else list(labels)
 
 
 def configure_logging(log_level: str) -> None:

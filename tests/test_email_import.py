@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src import email_parsers as ep  # noqa: E402
+from src.config import _validate_merchant_rule  # noqa: E402
 from src.importer import EmailImporter, find_planned_payment  # noqa: E402
 from src.wallet_api import WalletResponse  # noqa: E402
 from tests import fixtures as fx  # noqa: E402
@@ -24,7 +25,6 @@ CATEGORIES = [
     {"id": "cat-transport", "name": "Transportation"},
     {"id": "cat-energy", "name": "Energy & utilities"},
     {"id": "cat-shopping", "name": "Shopping"},
-    {"id": "cat-wellness", "name": "Wellness & beauty"},
     {"id": "cat-unknown-income", "name": "Unknown income"},
 ]
 LABELS = [
@@ -476,16 +476,27 @@ class ImporterTests(unittest.TestCase):
             self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE.replace("GRAB", name), T0, f"mc{index}")
         return [record.get("categoryId") for record in self.wallet.created]
 
-    def test_trains_are_transportation(self):
-        names = ["LRT2", "LRT-1", "LRT 1", "MRT3", "MRT-3", "DOTR MRT3", "LRTA", "LRMC"]
-        self.assertEqual(self.merchant_categories(self.make(), names), ["cat-transport"] * len(names))
-
-    def test_brunos_is_wellness(self):
-        self.assertEqual(self.merchant_categories(self.make(), ["BRUNOS GATEWAY"]), ["cat-wellness"])
+    def test_pattern_rule(self):
+        importer = self.make(
+            merchant_rules=[{"pattern": r"\b(LRT|MRT)(\b|\d)", "category": "Transportation"}],
+            default_card_category="Restaurants & fast food",
+        )
+        trains = ["LRT2", "LRT-1", "LRT 1", "MRT3", "MRT-3", "DOTR MRT3", "mrt"]
+        others = ["SM HYPERMRT", "SMRT CAFE", "ALRTON"]
+        expected = ["cat-transport"] * len(trains) + ["cat-food"] * len(others)
+        self.assertEqual(self.merchant_categories(importer, trains + others), expected)
 
     def test_unknown_merchants_use_default_category(self):
         importer = self.make(default_card_category="Restaurants & fast food")
-        self.assertEqual(self.merchant_categories(importer, ["HOSSEINS", "SMRT CAFE", "SM HYPERMRT"]), ["cat-food"] * 3)
+        self.assertEqual(self.merchant_categories(importer, ["HOSSEINS", "BRUNOS GATEWAY"]), ["cat-food"] * 2)
+
+    def test_merchant_rule_validation(self):
+        rule = {"pattern": r"\bMRT", "labels": "Train, Commute"}
+        _validate_merchant_rule(rule, "merchant_rules[1]")
+        self.assertEqual(rule["labels"], ["Train", "Commute"])
+        for bad in ({"category": "Transportation"}, {"pattern": "(MRT"}):
+            with self.assertRaises(RuntimeError):
+                _validate_merchant_rule(bad, "merchant_rules[1]")
 
     def test_default_category_can_be_turned_off(self):
         self.assertEqual(self.merchant_categories(self.make(default_card_category=""), ["HOSSEINS"]), [None])

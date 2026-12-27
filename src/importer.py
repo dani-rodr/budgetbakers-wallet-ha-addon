@@ -23,13 +23,12 @@ logger = logging.getLogger(__name__)
 
 PHARMACY_WORDS = ("drug", "pharma", "botika", "medic", "southstar", "mercury", "watsons", "generika", "chemist")
 
+# Only Grab is built in, because its charges are placeholders until the receipt arrives.
+# Every other merchant belongs in the add-on's `merchant_rules` option (see AGENTS.md).
 DEFAULT_MERCHANT_RULES = [
     {"match": "GRAB", "category": "Restaurants & fast food", "labels": ["Grabfood"]},
-    {"match": "BRUNOS", "category": "Wellness & beauty"},
-    # LRT2, LRT-1, LRT 1, MRT3, DOTR MRT-3, LRTA, LRMC (LRT-1 operator); not e.g. SMRT or HYPERMRT
-    {"pattern": r"(?<![a-z])(?:[lm]rt|lrta|lrmc)(?![a-z])|\b(?:light|metro) rail\b", "category": "Transportation"},
 ]
-DEFAULT_GRAB_RULES = {
+GRAB_RULES = {
     "food": {"category": "Restaurants & fast food", "labels": ["Grabfood"]},
     "mart_pharmacy": {"category": "Health care & doctor", "labels": ["Grabfood"]},
     "mart": {"category": "Groceries", "labels": ["Grabfood"]},
@@ -141,11 +140,10 @@ class EmailImporter:
         self._credit_account = config["maribank_credit_account"]
         self._debit_account = config["maribank_debit_account"]
         self._shopee_account = config.get("shopee_payment_account") or self._credit_account
-        # User rules are checked first; the defaults still apply to anything they don't match.
         self._default_card_category = config.get("default_card_category") or None
+        # User rules are checked first; the defaults still apply to anything they don't match.
         self._merchant_rules = list(config.get("merchant_rules") or []) + DEFAULT_MERCHANT_RULES
         self._bill_notify = bool(config.get("bill_payment_notify", True))
-        self._grab_rules = {**DEFAULT_GRAB_RULES, **(config.get("grab_rules") or {})}
         self._ignore_incoming = [s.lower() for s in config.get("ignore_incoming_from", ["Wise"])]
         self._planned_mode = config.get("planned_payment_mode", "notify")
         self._import_since = config.get("gmail_import_since")
@@ -364,7 +362,7 @@ class EmailImporter:
     # ---- helpers ------------------------------------------------------------------------
 
     def _own_account(self, counterparty: str | None, exclude: dict) -> dict | None:
-        """A Wallet account whose bank account number ends with the digits after the name ("BPI - 5829")."""
+        """A Wallet account whose bank account number ends with the digits after the name ("BPI - 1234")."""
         match = re.search(r"(\d{4})\s*$", counterparty or "")
         if not match:
             return None
@@ -390,67 +388,56 @@ class EmailImporter:
         service = receipt.get("service")
         if service == "mart" and any(w in (receipt.get("counterparty") or "").lower() for w in PHARMACY_WORDS):
             service = "mart_pharmacy"
-        rule = self._grab_rules.get(service) or self._grab_rules["food"]
-        return rule.get("category"), list(rule.get("labels", []))
+        rule = GRAB_RULES.get(service) or GRAB_RULES["food"]
+        return rule["category"], rule["labels"]
 
-    def _find_grab_charges(self, amount: float, at: datetime, before_only: bool = False) -> list[dict]:
-        """The Grab charge for this amount, or the split charges that add up to it (largest first)."""
-        lower = timedelta(0) if before_only else -RECEIPT_WINDOW_BEFORE
-        candidates = [
+    def _open_grab_charges(self, at: datetime, earliest: timedelta, latest: timedelta) -> list[dict]:
+        """Grab charges still without a receipt, made between `latest` and `earliest` before `at`; oldest first."""
+        entries = [
             entry
             for entry in self.state.data["ledger"]
             if entry["kind"] == ep.CARD_CHARGE
             and not entry.get("enriched")
             and _is_grab(entry.get("counterparty"))
-            and lower <= at - parse_timestamp(entry["occurred_at"]) <= RECEIPT_WINDOW_AFTER
+            and latest <= at - parse_timestamp(entry["occurred_at"]) <= earliest
         ]
+        return sorted(entries, key=lambda entry: entry["occurred_at"])
+
+    def _find_grab_charges(self, amount: float, at: datetime, before_only: bool = False) -> list[dict]:
+        """The Grab charge for this amount, or the charges that add up to it exactly (largest first)."""
+        latest = timedelta(0) if before_only else -RECEIPT_WINDOW_BEFORE
 
         def distance(group) -> timedelta:
             return min(abs(at - parse_timestamp(entry["occurred_at"])) for entry in group)
 
-        for size in range(1, MAX_SPLIT_CHARGES + 1):
-            groups = [g for g in combinations(candidates, size) if _is_split_charge(g) and abs(sum(e["amount"] for e in g) - amount) <= 0.005]
-            if groups:
-                return sorted(min(groups, key=distance), key=lambda entry: entry["amount"], reverse=True)
-        if before_only:
+        def exact_groups(window: timedelta, spread: timedelta) -> list[tuple]:
+            """Matching groups with the fewest charges."""
+            charges = self._open_grab_charges(at, window, latest)
+            for size in range(1, MAX_SPLIT_CHARGES + 1):
+                groups = [g for g in combinations(charges, size) if _is_one_booking(g, spread) and _same_amount(_total(g), amount)]
+                if groups:
+                    return groups
             return []
 
-        # Parts charged further apart: an order that was added to, or a fare top-up.
-        recent = [e for e in candidates if at - parse_timestamp(e["occurred_at"]) <= SPREAD_CHARGE_WINDOW]
-        for size in range(2, MAX_SPLIT_CHARGES + 1):
-            for group in combinations(recent, size):
-                if len({e["account_id"] for e in group}) == 1 and abs(_total(group) - amount) <= 0.005:
-                    return sorted(group, key=lambda entry: entry["amount"], reverse=True)
-        return []
+        groups = exact_groups(RECEIPT_WINDOW_AFTER, SPLIT_CHARGE_WINDOW)
+        if not groups and not before_only:
+            # Parts charged further apart: an order that was added to, or a fare top-up.
+            groups = exact_groups(SPREAD_CHARGE_WINDOW, SPREAD_CHARGE_WINDOW + RECEIPT_WINDOW_BEFORE)
+        return _largest_first(min(groups, key=distance)) if groups else []
 
     def _find_ride_bookings(self, amount: float, at: datetime) -> list[list[dict]]:
-        """Bookings a ride receipt may belong to when no charge made at booking matches it exactly.
+        """Bookings a ride receipt may belong to when no charge matches it exactly.
 
         The bank alerts show what Grab charged at booking; the receipt has the final fare, so every
         booking close to the fare is returned.
         """
-        candidates = sorted(
-            (
-                entry
-                for entry in self.state.data["ledger"]
-                if entry["kind"] == ep.CARD_CHARGE
-                and not entry.get("enriched")
-                and _is_grab(entry.get("counterparty"))
-                and timedelta(0) <= at - parse_timestamp(entry["occurred_at"]) <= RIDE_CHARGE_WINDOW
-            ),
-            key=lambda entry: entry["occurred_at"],
-        )
-
-        def largest_first(group) -> list[dict]:
-            return sorted(group, key=lambda entry: entry["amount"], reverse=True)
-
         bookings: list[list[dict]] = []
-        for entry in candidates:
-            if bookings and _is_split_charge([*bookings[-1], entry]):
+        for entry in self._open_grab_charges(at, RIDE_CHARGE_WINDOW, timedelta(0)):
+            if bookings and _is_one_booking([*bookings[-1], entry], SPLIT_CHARGE_WINDOW):
                 bookings[-1].append(entry)
             else:
                 bookings.append([entry])
-        return [largest_first(b) for b in bookings if abs(_total(b) - amount) <= RIDE_FARE_TOLERANCE * amount]
+        return [_largest_first(b) for b in bookings if abs(_total(b) - amount) <= RIDE_FARE_TOLERANCE * amount]
 
     def _covered_by_ride_receipt(self, event: ep.EmailEvent, account: dict) -> bool:
         """True for a top-up alert that arrives after the receipt already set the record to the higher fare."""
@@ -458,7 +445,7 @@ class EmailImporter:
             if (
                 entry.get("top_up_due")
                 and entry["account_id"] == account["id"]
-                and abs(entry["top_up_due"] - event.amount) <= 0.005
+                and _same_amount(entry["top_up_due"], event.amount)
                 and abs(event.occurred_at - parse_timestamp(entry["receipt_at"])) <= TOP_UP_WINDOW
             ):
                 entry["top_up_due"] = 0
@@ -507,14 +494,14 @@ class EmailImporter:
     def _take_pending_receipt(self, event: ep.EmailEvent) -> dict | None:
         for receipt in self.state.data["pending_receipts"]:
             delta = parse_timestamp(receipt["occurred_at"]) - event.occurred_at
-            if abs(receipt["amount"] - event.amount) <= 0.005 and -RECEIPT_WINDOW_BEFORE <= delta <= RECEIPT_WINDOW_AFTER:
+            if _same_amount(receipt["amount"], event.amount) and -RECEIPT_WINDOW_BEFORE <= delta <= RECEIPT_WINDOW_AFTER:
                 self.state.data["pending_receipts"].remove(receipt)
                 return receipt
         return None
 
     def _find_ledger(self, kinds, amount, around, window, counterparty: str | None = None) -> dict | None:
         for entry in self.state.data["ledger"]:
-            if entry["kind"] not in kinds or abs(entry["amount"] - amount) > 0.005:
+            if entry["kind"] not in kinds or not _same_amount(entry["amount"], amount):
                 continue
             if abs(parse_timestamp(entry["occurred_at"]) - around) > window:
                 continue
@@ -698,11 +685,12 @@ def _add_months(value: datetime, months: int) -> datetime:
 
 
 def _match_rule(rules: list[dict], text: str | None) -> dict | None:
-    text = (text or "").lower()
+    """The first rule whose `match` text or `pattern` regex is found in the merchant name, ignoring case."""
+    text = text or ""
     for rule in rules:
-        if rule.get("pattern") and re.search(rule["pattern"], text):
+        if rule.get("match") and str(rule["match"]).lower() in text.lower():
             return rule
-        if str(rule.get("match", "")).lower() in text and rule.get("match"):
+        if rule.get("pattern") and re.search(rule["pattern"], text, re.IGNORECASE):
             return rule
     return None
 
@@ -715,10 +703,18 @@ def _total(entries) -> float:
     return round(sum(entry["amount"] for entry in entries), 2)
 
 
-def _is_split_charge(group) -> bool:
-    """One charge, or charges on one account made within moments of each other."""
-    times = [parse_timestamp(entry["occurred_at"]) for entry in group]
-    return max(times) - min(times) <= SPLIT_CHARGE_WINDOW and len({entry["account_id"] for entry in group}) == 1
+def _same_amount(first: float, second: float) -> bool:
+    return abs(first - second) <= 0.005
+
+
+def _largest_first(entries) -> list[dict]:
+    return sorted(entries, key=lambda entry: entry["amount"], reverse=True)
+
+
+def _is_one_booking(entries, window: timedelta) -> bool:
+    """One charge, or charges on the same account made within `window` of each other."""
+    times = [parse_timestamp(entry["occurred_at"]) for entry in entries]
+    return max(times) - min(times) <= window and len({entry["account_id"] for entry in entries}) == 1
 
 
 def _first_word(text: str | None) -> str:

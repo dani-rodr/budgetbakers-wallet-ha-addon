@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.7
+
+- `merchant_rules` accept a `pattern` (regular expression) as well as `match`.
+- The built-in LRT/MRT and Bruno's rules from 0.2.6 are removed; add them to `merchant_rules` instead (see DOCS.md). Only GRAB stays built in.
+
 ## 0.2.6
 
 - Card charges from unknown merchants default to Restaurants & fast food (`default_card_category`).

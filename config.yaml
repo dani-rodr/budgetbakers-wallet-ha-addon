@@ -1,5 +1,5 @@
 name: BudgetBakers Wallet
-version: "0.2.6"
+version: "0.2.7"
 slug: budgetbakers-wallet
 description: Polls BudgetBakers Wallet REST data and publishes it to Home Assistant via MQTT auto-discovery.
 url: "https://github.com/dani-rodr/budgetbakers-wallet-ha-addon"
@@ -65,7 +65,8 @@ schema:
   ignore_incoming_from:
     - str
   merchant_rules:
-    - match: str
+    - match: str?
+      pattern: str?
       category: str?
       labels: str?
   default_card_category: str?
