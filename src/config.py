@@ -28,6 +28,7 @@ DEFAULT_CONFIG = {
     "planned_payment_mode": "notify",
     "ignore_incoming_from": ["Wise"],
     "merchant_rules": [],
+    "default_card_category": "Restaurants & fast food",
     "bill_payment_notify": True,
     "notify_service": None,
     "mqtt_host": None,
@@ -96,6 +97,7 @@ GMAIL_KEYS = (
     "planned_payment_mode",
     "ignore_incoming_from",
     "merchant_rules",
+    "default_card_category",
     "bill_payment_notify",
     "notify_service",
 )

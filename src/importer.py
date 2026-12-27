@@ -25,6 +25,8 @@ PHARMACY_WORDS = ("drug", "pharma", "botika", "medic", "southstar", "mercury", "
 
 DEFAULT_MERCHANT_RULES = [
     {"match": "GRAB", "category": "Restaurants & fast food", "labels": ["Grabfood"]},
+    # LRT2, LRT-1, LRT 1, MRT3, DOTR MRT-3, LRTA, LRMC (LRT-1 operator); not e.g. SMRT or HYPERMRT
+    {"pattern": r"(?<![a-z])(?:[lm]rt|lrta|lrmc)(?![a-z])|\b(?:light|metro) rail\b", "category": "Transportation"},
 ]
 DEFAULT_GRAB_RULES = {
     "food": {"category": "Restaurants & fast food", "labels": ["Grabfood"]},
@@ -138,6 +140,7 @@ class EmailImporter:
         self._debit_account = config["maribank_debit_account"]
         self._shopee_account = config.get("shopee_payment_account") or self._credit_account
         # User rules are checked first; the defaults still apply to anything they don't match.
+        self._default_card_category = config.get("default_card_category") or None
         self._merchant_rules = list(config.get("merchant_rules") or []) + DEFAULT_MERCHANT_RULES
         self._bill_notify = bool(config.get("bill_payment_notify", True))
         self._grab_rules = {**DEFAULT_GRAB_RULES, **(config.get("grab_rules") or {})}
@@ -219,7 +222,8 @@ class EmailImporter:
             return "covered_by_ride_receipt"
 
         rule = _match_rule(self._merchant_rules, event.counterparty) or {}
-        category, labels, counterparty, note = rule.get("category"), rule.get("labels", []), event.counterparty, None
+        category = rule.get("category") or self._default_card_category
+        labels, counterparty, note = rule.get("labels", []), event.counterparty, None
         enriched = False
         if _is_grab(event.counterparty):
             receipt = self._take_pending_receipt(event)
@@ -690,6 +694,8 @@ def _add_months(value: datetime, months: int) -> datetime:
 def _match_rule(rules: list[dict], text: str | None) -> dict | None:
     text = (text or "").lower()
     for rule in rules:
+        if rule.get("pattern") and re.search(rule["pattern"], text):
+            return rule
         if str(rule.get("match", "")).lower() in text and rule.get("match"):
             return rule
     return None

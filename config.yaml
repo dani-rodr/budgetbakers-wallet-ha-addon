@@ -1,5 +1,5 @@
 name: BudgetBakers Wallet
-version: "0.2.5"
+version: "0.2.6"
 slug: budgetbakers-wallet
 description: Polls BudgetBakers Wallet REST data and publishes it to Home Assistant via MQTT auto-discovery.
 url: "https://github.com/dani-rodr/budgetbakers-wallet-ha-addon"
@@ -35,6 +35,7 @@ options:
   ignore_incoming_from:
     - Wise
   merchant_rules: []
+  default_card_category: Restaurants & fast food
   bill_payment_notify: true
   log_level: info
 schema:
@@ -67,6 +68,7 @@ schema:
     - match: str
       category: str?
       labels: str?
+  default_card_category: str?
   bill_payment_notify: bool
   notify_service: str?
   log_level: list(debug|info|warning|error)

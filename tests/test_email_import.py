@@ -461,6 +461,22 @@ class ImporterTests(unittest.TestCase):
         self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE.replace("645.00", "100.00"), T0, "m2")
         self.assertEqual([r["categoryId"] for r in self.wallet.created], ["cat-health", "cat-food"])
 
+    def merchant_categories(self, importer, names):
+        for index, name in enumerate(names):
+            self.feed(importer, fx.MARIBANK, "Successful Credit Card Transaction", fx.CREDIT_CHARGE.replace("GRAB", name), T0, f"mc{index}")
+        return [record.get("categoryId") for record in self.wallet.created]
+
+    def test_trains_are_transportation(self):
+        names = ["LRT2", "LRT-1", "LRT 1", "MRT3", "MRT-3", "DOTR MRT3", "LRTA", "LRMC"]
+        self.assertEqual(self.merchant_categories(self.make(), names), ["cat-transport"] * len(names))
+
+    def test_unknown_merchants_use_default_category(self):
+        importer = self.make(default_card_category="Restaurants & fast food")
+        self.assertEqual(self.merchant_categories(importer, ["HOSSEINS", "SMRT CAFE", "SM HYPERMRT"]), ["cat-food"] * 3)
+
+    def test_default_category_can_be_turned_off(self):
+        self.assertEqual(self.merchant_categories(self.make(default_card_category=""), ["HOSSEINS"]), [None])
+
     def test_failing_write_is_retried_then_given_up(self):
         importer = self.make()
 

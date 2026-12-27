@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.6
+
+- Card charges from unknown merchants default to Restaurants & fast food (`default_card_category`).
+- LRT and MRT fares are recorded as Transportation.
+
 ## 0.2.5
 
 - Grab rides: the receipt fare replaces the amount charged at booking when the final fare is lower or higher (within 20%). Fare top-ups are merged, and one that arrives after the receipt is not recorded twice. If more than one booking could match, a notification is sent instead.
