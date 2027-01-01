@@ -43,14 +43,14 @@ balance_overrides:
 
 The add-on treats each override as the correct balance after all transactions up to `as_of`, then applies only records after that timestamp. `as_of` may be a date or an ISO date/time; a time without an offset is treated as UTC. Without an override, the balance is Wallet's own computed balance.
 
-## Gmail import (MariBank + Grab)
+## Gmail import (MariBank, BPI and Grab)
 
-The add-on can read MariBank alert emails and Grab receipts from Gmail and create Wallet records for you.
+The add-on can read MariBank alerts, BPI incoming-transfer emails and Grab receipts from Gmail and create Wallet records for you.
 
 ### Setup
 
 1. Turn on 2-Step Verification for your Google account, then create an app password at <https://myaccount.google.com/apppasswords>.
-2. In Gmail, create a filter for `from:(alerts@maribank.com.ph OR no-reply@grab.com)` that applies the label `wallet-import` (optionally "Skip the Inbox").
+2. In Gmail, create a filter for `from:(alerts@maribank.com.ph OR bpiinstapay@bpi.com.ph OR no-reply@grab.com)` that applies the label `wallet-import` (optionally "Skip the Inbox").
 3. Configure the add-on:
 
 ```yaml
@@ -78,7 +78,7 @@ The add-on checks the label every `gmail_poll_interval_seconds` and moves each p
 | Bill payment (MERALCO, PLDT, …) | Not recorded: bills are tracked with planned payments in Wallet. A notification reminds you of each payment (`bill_payment_notify: false` turns it off) |
 | MariBank / InstaPay transfer sent | Expense on the debit account (label Instapay for InstaPay); a transfer to one of your own Wallet accounts becomes a paired transfer |
 | Transfer refunded | Deletes the matching transfer record, or notifies you if none was imported |
-| Transfer received | Income on the debit account, unless the sender matches `ignore_incoming_from`. From one of your own Wallet accounts (matched by the last 4 digits of its bank account number, e.g. `BPI - 1234`) it becomes a paired transfer |
+| Transfer received (MariBank, or InstaPay to BPI) | Income on the account that received it; `incoming_rules` set the category. BPI is matched by the last 4 digits of its bank account number in Wallet. Skipped if the sender matches `ignore_incoming_from`. From one of your own Wallet accounts (matched by the last 4 digits of its bank account number, e.g. `BPI - 1234`) it becomes a paired transfer; BPI's email about a transfer from your own MariBank is skipped because MariBank's alert already recorded it |
 | MariCard Credit bill repayment | Transfer from the debit account to the credit account |
 | Foreign-currency charge | Not recorded; you get a notification to add it with the final PHP amount |
 
@@ -102,6 +102,14 @@ merchant_rules:
 ```
 
 Each rule needs `match` or `pattern`; both ignore upper and lower case. `match` is text found anywhere in the merchant name. `pattern` is a regular expression for when plain text matches too much: the one above finds LRT2, LRT-1 and MRT3 but not HYPERMRT. Put patterns in single quotes. `labels` is a comma-separated list of Wallet label names. Your rules are checked first; the built-in GRAB rule still applies to anything they don't match. Any other card charge gets `default_card_category` (Restaurants & fast food); leave it empty to keep those uncategorised. Restart the add-on after changing rules: today's card charges are then re-tagged, unless you edited them in Wallet or a Grab receipt already set them. Older records stay as they are.
+
+`incoming_rules` work the same way for money you receive, using the sender's name. Anything they don't match is recorded as Unknown income:
+
+```yaml
+incoming_rules:
+  - match: Wise
+    category: Income
+```
 
 ### Not covered by email
 

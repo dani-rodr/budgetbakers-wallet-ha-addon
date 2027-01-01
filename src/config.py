@@ -27,7 +27,8 @@ DEFAULT_CONFIG = {
     "maribank_debit_account": "Maribank",
     "shopee_payment_account": None,
     "planned_payment_mode": "notify",
-    "ignore_incoming_from": ["Wise"],
+    "ignore_incoming_from": [],
+    "incoming_rules": [],
     "merchant_rules": [],
     "default_card_category": "Restaurants & fast food",
     "bill_payment_notify": True,
@@ -97,6 +98,7 @@ GMAIL_KEYS = (
     "shopee_payment_account",
     "planned_payment_mode",
     "ignore_incoming_from",
+    "incoming_rules",
     "merchant_rules",
     "default_card_category",
     "bill_payment_notify",
@@ -117,11 +119,12 @@ def _validate_gmail(config: dict) -> None:
         except ValueError as exc:
             raise RuntimeError("Configuration value 'gmail_import_since' is not an ISO date/time") from exc
     config["gmail_poll_interval_seconds"] = max(30, int(config["gmail_poll_interval_seconds"]))
-    for index, rule in enumerate(config["merchant_rules"] or [], start=1):
-        _validate_merchant_rule(rule, f"merchant_rules[{index}]")
+    for option in ("merchant_rules", "incoming_rules"):
+        for index, rule in enumerate(config[option] or [], start=1):
+            _validate_rule(rule, f"{option}[{index}]")
 
 
-def _validate_merchant_rule(rule: dict, name: str) -> None:
+def _validate_rule(rule: dict, name: str) -> None:
     if not isinstance(rule, dict) or not (rule.get("match") or rule.get("pattern")):
         raise RuntimeError(f"Configuration value '{name}' needs a 'match' text or a 'pattern'")
     try:

@@ -41,6 +41,20 @@ TRANSFER_IN_WISE = (
     "Reference No: 651000 Please save this email."
 )
 TRANSFER_IN_FRIEND = TRANSFER_IN_WISE.replace("Wise Pilipinas, Inc. - 3333", "PEDRO SANTOS - 4444").replace("50,000.00", "1,500.00")
+BPI = "BPI InstaPay <bpiinstapay@bpi.com.ph>"
+BPI_IN_SUBJECT = "Incoming Interbank Funds Transfer Confirmation"
+BPI_IN_WISE = """
+Dear JUAN, You have an incoming interbank funds transfer sent via Instapay with the following details.
+| Interbank Funds Transfer Transaction Details |
+| Reference Number | 20270101TESTREF0001 |
+| Transaction Date and Time | Friday, Jan 01 2027; 05:55:55 PM(GMT + 8) |
+| Transfer From | XXXXXX3333 |
+| Transfer To | XXXXXX5555 |
+| Bank Name | Wise Pilipinas, Inc. |
+| Transfer Amount | PHP 50,000.00 |
+| Transfer Service | INSTAPAY |
+"""
+BPI_IN_MARIBANK = BPI_IN_WISE.replace("XXXXXX3333", "XXXXXXX1111").replace("Wise Pilipinas, Inc.", "MariBank, Philippines")
 REPAYMENT = (
     "Dear JUAN DELA CRUZ, You have fully repaid your MariCard Credit Bill in full, amounting to PHP 39,689.94. "
     "Keep paying your MariCard Credit bill on time."

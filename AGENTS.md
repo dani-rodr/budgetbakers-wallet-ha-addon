@@ -1,6 +1,6 @@
 # Agent guide
 
-Home Assistant add-on that publishes BudgetBakers Wallet data over MQTT and imports MariBank alerts and Grab receipts from Gmail into Wallet.
+Home Assistant add-on that publishes BudgetBakers Wallet data over MQTT and imports MariBank and BPI alerts and Grab receipts from Gmail into Wallet.
 
 ## Changing how a merchant is tagged: edit the config, not the code
 
@@ -18,6 +18,7 @@ merchant_rules:
     category: Transportation
 ```
 
+- Incoming transfers have their own list, `incoming_rules`, in the same format but matched on the sender (e.g. `match: Wise`, `category: Income`).
 - Use the merchant name exactly as it appears in the bank alert or the add-on log (`Gmail import: card_charge ...`).
 - `category` and `labels` must be names that exist in Wallet.
 - Rules are checked in order and the first hit wins. Unmatched card charges get `default_card_category`.

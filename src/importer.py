@@ -147,7 +147,8 @@ class EmailImporter:
         # User rules are checked first; the defaults still apply to anything they don't match.
         self._merchant_rules = list(config.get("merchant_rules") or []) + DEFAULT_MERCHANT_RULES
         self._bill_notify = bool(config.get("bill_payment_notify", True))
-        self._ignore_incoming = [s.lower() for s in config.get("ignore_incoming_from", ["Wise"])]
+        self._ignore_incoming = [s.lower() for s in config.get("ignore_incoming_from") or []]
+        self._incoming_rules = list(config.get("incoming_rules") or [])
         self._planned_mode = config.get("planned_payment_mode", "notify")
         self._import_since = config.get("gmail_import_since")
         self.lookups = WalletLookups(client)
@@ -285,11 +286,25 @@ class EmailImporter:
         sender = (event.counterparty or "").lower()
         if any(word in sender for word in self._ignore_incoming):
             return "ignored_by_rule"
-        account = self.lookups.account(self._debit_account)
+        maribank = self.lookups.account(self._debit_account)
+        account = maribank
+        if event.details.get("to_last4"):  # only BPI's alerts name the receiving account this way
+            account = self._account_ending_in(event.details["to_last4"])
+            if not account:
+                self._notify(
+                    "Wallet import: unknown account",
+                    f"{event.currency} {event.amount:,.2f} from {event.counterparty} went to an account ending in "
+                    f"{event.details['to_last4']}, which no Wallet account has as its bank account number. Add it by hand.",
+                )
+                return "unknown_account_notified"
         own = self._own_account(event.counterparty, exclude=account)
+        if own and own["id"] == maribank["id"]:
+            return "recorded_by_maribank_alert"
         if own:
             return self._own_transfer(event, account, own, event.amount)
-        body = self._record_body(event, account, event.amount, "Unknown income", [], event.counterparty, f"Transfer ref {event.reference}")
+        rule = _match_rule(self._incoming_rules, event.counterparty) or {}
+        category, labels = rule.get("category") or "Unknown income", rule.get("labels") or []
+        body = self._record_body(event, account, event.amount, category, labels, event.counterparty, f"Transfer ref {event.reference}")
         record_id = self._create(body)
         self._remember(event, account, record_id)
         return "created"
@@ -371,11 +386,13 @@ class EmailImporter:
     def _own_account(self, counterparty: str | None, exclude: dict) -> dict | None:
         """A Wallet account whose bank account number ends with the digits after the name ("BPI - 1234")."""
         match = re.search(r"(\d{4})\s*$", counterparty or "")
-        if not match:
-            return None
+        account = self._account_ending_in(match.group(1)) if match else None
+        return account if account and account.get("id") != exclude.get("id") else None
+
+    def _account_ending_in(self, last4: str) -> dict | None:
         for account in self.lookups.accounts:
             number = re.sub(r"\D", "", account.get("bankAccountNumber") or "")
-            if account.get("id") != exclude.get("id") and not account.get("archived") and number.endswith(match.group(1)):
+            if not account.get("archived") and number.endswith(last4):
                 return account
         return None
 
@@ -748,7 +765,7 @@ def _add_months(value: datetime, months: int) -> datetime:
 
 
 def _match_rule(rules: list[dict], text: str | None) -> dict | None:
-    """The first rule whose `match` text or `pattern` regex is found in the merchant name, ignoring case."""
+    """The first rule whose `match` text or `pattern` regex is found in the merchant or sender name, ignoring case."""
     text = text or ""
     for rule in rules:
         if rule.get("match") and str(rule["match"]).lower() in text.lower():

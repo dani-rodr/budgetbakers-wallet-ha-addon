@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src import email_parsers as ep  # noqa: E402
-from src.config import _validate_merchant_rule  # noqa: E402
+from src.config import _validate_rule  # noqa: E402
 from src.importer import EmailImporter, find_planned_payment  # noqa: E402
 from src.wallet_api import WalletResponse  # noqa: E402
 from tests import fixtures as fx  # noqa: E402
@@ -25,6 +25,7 @@ CATEGORIES = [
     {"id": "cat-transport", "name": "Transportation"},
     {"id": "cat-energy", "name": "Energy & utilities"},
     {"id": "cat-shopping", "name": "Shopping"},
+    {"id": "cat-income", "name": "Income"},
     {"id": "cat-unknown-income", "name": "Unknown income"},
 ]
 LABELS = [
@@ -402,12 +403,38 @@ class ImporterTests(unittest.TestCase):
                                datetime(2026, 12, 15, tzinfo=timezone.utc), "m")
         self.assertIsNotNone(find_planned_payment(orders, "acc-debit", repay, keyword="credit card"))
 
-    def test_wise_incoming_ignored_other_incoming_created(self):
-        importer = self.make()
+    def test_ignored_incoming_sender_and_unknown_income(self):
+        importer = self.make(ignore_incoming_from=["Wise"])
         self.feed(importer, fx.MARIBANK, "MariBank Transfer Notification", fx.TRANSFER_IN_WISE, T0, "m1")
+        self.feed(importer, fx.BPI, fx.BPI_IN_SUBJECT, fx.BPI_IN_WISE, T0, "m2")
         self.assertEqual(self.wallet.created, [])
-        self.feed(importer, fx.MARIBANK, "MariBank Transfer Notification", fx.TRANSFER_IN_FRIEND, T0, "m2")
+        self.feed(importer, fx.MARIBANK, "MariBank Transfer Notification", fx.TRANSFER_IN_FRIEND, T0, "m3")
         self.assertEqual((self.wallet.created[0]["amount"], self.wallet.created[0]["categoryId"]), (1500.0, "cat-unknown-income"))
+
+    WISE_RULE = {"match": "Wise", "category": "Income"}
+
+    def test_wise_transfers_are_income_on_the_receiving_account(self):
+        importer = self.make(incoming_rules=[self.WISE_RULE])
+        self.feed(importer, fx.MARIBANK, "MariBank Transfer Notification", fx.TRANSFER_IN_WISE, T0, "m1")
+        self.feed(importer, fx.BPI, fx.BPI_IN_SUBJECT, fx.BPI_IN_WISE, T0, "m2")
+        # A second transfer of the same amount seconds later is a separate one.
+        self.feed(importer, fx.BPI, fx.BPI_IN_SUBJECT, fx.BPI_IN_WISE, T0 + timedelta(seconds=27), "m3")
+        self.assertEqual(
+            [(r["accountId"], r["amount"], r["categoryId"], r["counterParty"]) for r in self.wallet.created],
+            [(account, 50000.0, "cat-income", "Wise Pilipinas, Inc. - 3333") for account in ("acc-debit", "acc-bpi", "acc-bpi")],
+        )
+        self.assertIn("20270101TESTREF0001", self.wallet.created[1]["note"])
+
+    def test_bpi_alert_for_transfer_from_own_maribank_is_not_recorded_twice(self):
+        importer = self.make(incoming_rules=[self.WISE_RULE])
+        self.feed(importer, fx.BPI, fx.BPI_IN_SUBJECT, fx.BPI_IN_MARIBANK, T0, "m1")
+        self.assertEqual(self.wallet.created, [])
+
+    def test_bpi_alert_for_unknown_account_notifies(self):
+        importer = self.make(incoming_rules=[self.WISE_RULE])
+        self.feed(importer, fx.BPI, fx.BPI_IN_SUBJECT, fx.BPI_IN_WISE.replace("XXXXXX5555", "XXXXXX9876"), T0, "m1")
+        self.assertEqual(self.wallet.created, [])
+        self.assertIn("9876", self.notifier.messages[0][1])
 
     def test_credit_repayment_creates_paired_transfer(self):
         importer = self.make()
@@ -564,11 +591,11 @@ class ImporterTests(unittest.TestCase):
 
     def test_merchant_rule_validation(self):
         rule = {"pattern": r"\bMRT", "labels": "Train, Commute"}
-        _validate_merchant_rule(rule, "merchant_rules[1]")
+        _validate_rule(rule, "merchant_rules[1]")
         self.assertEqual(rule["labels"], ["Train", "Commute"])
         for bad in ({"category": "Transportation"}, {"pattern": "(MRT"}):
             with self.assertRaises(RuntimeError):
-                _validate_merchant_rule(bad, "merchant_rules[1]")
+                _validate_rule(bad, "merchant_rules[1]")
 
     def test_default_category_can_be_turned_off(self):
         self.assertEqual(self.merchant_categories(self.make(default_card_category=""), ["HOSSEINS"]), [None])

@@ -1,4 +1,4 @@
-"""Turn MariBank alert and Grab receipt emails into structured events.
+"""Turn MariBank and BPI alerts and Grab receipt emails into structured events.
 
 Parsers work on whitespace-collapsed plain text so they tolerate both the raw HTML
 bodies seen over IMAP and Gmail's own plain-text rendering.
@@ -13,6 +13,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 
 MARIBANK_SENDER = "alerts@maribank.com.ph"
+BPI_INSTAPAY_SENDER = "bpiinstapay@bpi.com.ph"
 GRAB_SENDER = "no-reply@grab.com"
 
 # Event kinds
@@ -93,6 +94,8 @@ def parse_email(sender: str, subject: str, body_text: str, occurred_at: datetime
 
     if MARIBANK_SENDER in sender:
         return _parse_maribank(subject, text, occurred_at, message_id)
+    if BPI_INSTAPAY_SENDER in sender:
+        return _parse_bpi(subject, text, occurred_at, message_id)
     if GRAB_SENDER in sender:
         return _parse_grab(subject, text, occurred_at, message_id)
     return None
@@ -209,6 +212,27 @@ def _parse_maribank(subject: str, text: str, occurred_at: datetime, message_id: 
         )
 
     return None
+
+
+def _parse_bpi(subject: str, text: str, occurred_at: datetime, message_id: str) -> EmailEvent | None:
+    if subject.lower() != "incoming interbank funds transfer confirmation":
+        return None
+    match = _search(
+        r"Transfer From:? X*(\d{3,}) Transfer To:? X*(\d{3,}) Bank Name:? (.+?) Transfer Amount:? " + _CURRENCY_AMOUNT, text
+    )
+    if not match:
+        return None
+    reference = _search(r"Reference Number:? (\S+)", text)
+    return EmailEvent(
+        kind=TRANSFER_IN,
+        amount=parse_amount(match.group(5)),
+        currency=match.group(4),
+        occurred_at=occurred_at,
+        message_id=message_id,
+        counterparty=f"{match.group(3).strip()} - {match.group(1)[-4:]}",  # same shape as MariBank's alerts
+        reference=reference.group(1) if reference else None,
+        details={"to_last4": match.group(2)[-4:]},
+    )
 
 
 _GRAB_TOTAL = r"₱ ?" + _AMOUNT

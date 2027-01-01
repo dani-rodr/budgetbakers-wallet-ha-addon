@@ -1,5 +1,5 @@
 name: BudgetBakers Wallet
-version: "0.2.9"
+version: "0.3.0"
 slug: budgetbakers-wallet
 description: Polls BudgetBakers Wallet REST data and publishes it to Home Assistant via MQTT auto-discovery.
 url: "https://github.com/dani-rodr/budgetbakers-wallet-ha-addon"
@@ -32,8 +32,8 @@ options:
   maribank_credit_account: Credit Card
   maribank_debit_account: Maribank
   planned_payment_mode: notify
-  ignore_incoming_from:
-    - Wise
+  ignore_incoming_from: []
+  incoming_rules: []
   merchant_rules: []
   default_card_category: Restaurants & fast food
   bill_payment_notify: true
@@ -64,6 +64,11 @@ schema:
   planned_payment_mode: list(notify|create)
   ignore_incoming_from:
     - str
+  incoming_rules:
+    - match: str?
+      pattern: str?
+      category: str?
+      labels: str?
   merchant_rules:
     - match: str?
       pattern: str?

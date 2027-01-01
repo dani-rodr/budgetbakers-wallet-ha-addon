@@ -10,7 +10,7 @@ A lightweight Home Assistant add-on that polls the BudgetBakers Wallet REST API 
 - Configurable publish scope
 - Raw retained MQTT topics for accounts and recent transactions
 - Per-account balance sensors using Wallet's own computed balance
-- Optional Gmail import: turns MariBank alerts and Grab receipts into Wallet records (see DOCS.md)
+- Optional Gmail import: turns MariBank and BPI alerts and Grab receipts into Wallet records (see DOCS.md)
 
 ## Configuration
 
@@ -30,7 +30,8 @@ A lightweight Home Assistant add-on that polls the BudgetBakers Wallet REST API 
 | `gmail_dry_run` | `true` | Log and show what would be recorded without writing to Wallet |
 | `maribank_credit_account` / `maribank_debit_account` | `Credit Card` / `Maribank` | Wallet account (name or id) for MariCard Credit and Debit |
 | `planned_payment_mode` | `notify` | `notify`: don't record payments that match a planned payment, ask you to confirm it in Wallet instead |
-| `ignore_incoming_from` | `Wise` | Incoming transfers from these senders are skipped |
+| `ignore_incoming_from` | | Incoming transfers from these senders are skipped |
+| `incoming_rules` | | Category and labels for incoming transfers by sender (see DOCS.md) |
 | `merchant_rules` | | Category and labels by merchant text or pattern (see DOCS.md) |
 | `default_card_category` | `Restaurants & fast food` | Category for card charges no rule matches; empty leaves them uncategorised |
 | `bill_payment_notify` | `true` | Notify about bill payments (bills are never recorded automatically) |

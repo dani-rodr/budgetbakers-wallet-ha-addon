@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Incoming InstaPay transfers to BPI are imported from BPI's emails, into the Wallet account with that bank account number. Add `bpiinstapay@bpi.com.ph` to your Gmail filter.
+- New `incoming_rules` set the category and labels of incoming transfers by sender, e.g. Wise → Income.
+- `ignore_incoming_from` no longer contains Wise by default. If you already saved that option, remove Wise from it to import those transfers.
+
 ## 0.2.9
 
 - Grab rides booked with several car types: when the receipt matches the cheaper car, the unused top-up charge made seconds later (e.g. ₱491 + ₱257, receipt ₱491) is removed instead of staying as food.
