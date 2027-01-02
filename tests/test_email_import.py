@@ -316,6 +316,27 @@ class ImporterTests(unittest.TestCase):
         self.assertEqual((self.wallet.patched[0]["id"], self.wallet.patched[0]["amount"]), ("rec-1", -645.0))
         self.assertEqual(self.wallet.deleted, ["rec-2"])
 
+    def adjusted_receipt(self, importer, at, msg_id):
+        body = fx.GRABFOOD_RECEIPT + "*The total has been adjusted by your driver."
+        self.feed(importer, fx.GRAB, "Your Grab E-Receipt", body, at, msg_id)
+
+    def test_adjusted_order_updates_the_original_charge(self):
+        importer = self.make()
+        self.charge(importer, "1788.75", T0, "m1")
+        self.charge(importer, "329.00", T0 + timedelta(minutes=11), "m2")
+        self.adjusted_receipt(importer, T0 + timedelta(minutes=31), "m3")
+        self.charge(importer, "1196.80", T0 + timedelta(minutes=40), "m4")
+        self.assertEqual([(p["id"], p["amount"]) for p in self.wallet.patched], [("rec-1", -645.0)])
+        self.assertEqual(self.wallet.deleted, [])
+
+    def test_adjusted_order_with_two_possible_charges_notifies(self):
+        importer = self.make()
+        self.charge(importer, "1788.75", T0, "m1")
+        self.charge(importer, "900.00", T0 + timedelta(minutes=11), "m2")
+        self.adjusted_receipt(importer, T0 + timedelta(minutes=31), "m3")
+        self.assertEqual(self.wallet.patched, [])
+        self.assertIn("PHP 1,788.75 or PHP 900.00", self.notifier.messages[0][1])
+
     def test_food_receipt_must_match_exactly(self):
         importer = self.make()
         self.charge(importer, "650.00", T0, "m1")

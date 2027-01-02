@@ -359,6 +359,18 @@ class EmailImporter:
                 self.state.data["pending_receipts"].append(receipt)
                 return "ambiguous_ride_notified"
             entries = bookings[0] if bookings else []
+        elif not entries and event.details.get("adjusted"):
+            charges = self._find_adjusted_order_charges(event.amount, event.occurred_at)
+            if len(charges) > 1:
+                totals = " or ".join(f"{event.currency} {charge['amount']:,.2f}" for charge in charges)
+                self._notify(
+                    "Wallet: check Grab order",
+                    f"Grab changed the total of {event.counterparty} to {event.currency} {event.amount:,.2f} ({event.reference}). "
+                    f"It could belong to the charge of {totals}. Nothing was changed; update the right record in Wallet.",
+                )
+                self.state.data["pending_receipts"].append(receipt)
+                return "ambiguous_order_notified"
+            entries = charges
         if not entries:
             self.state.data["pending_receipts"].append(receipt)
             return "waiting_for_bank_alert"
@@ -510,6 +522,10 @@ class EmailImporter:
             else:
                 bookings.append([entry])
         return [_largest_first(b) for b in bookings if near_fare(_total(b)) or any(near_fare(entry["amount"]) for entry in b)]
+
+    def _find_adjusted_order_charges(self, amount: float, at: datetime) -> list[dict]:
+        """Open charges an order may have been paid with before Grab lowered its total."""
+        return [entry for entry in self._open_grab_charges(at, SPREAD_CHARGE_WINDOW, timedelta(0)) if entry["amount"] > amount]
 
     def _booked_together(self, entries: list[dict]) -> list[dict]:
         """Other open Grab charges made within seconds of a ride's charges: top-ups the final fare didn't use."""

@@ -290,5 +290,9 @@ def _parse_grab(subject: str, text: str, occurred_at: datetime, message_id: str)
         message_id=message_id,
         counterparty=merchant.group(1).strip() if merchant else None,
         reference=booking.group(1) if booking else None,
-        details={"service": service, "card_last4": card.group(1) if card else None},
+        details={
+            "service": service,
+            "card_last4": card.group(1) if card else None,
+            "adjusted": "total has been adjusted" in text.lower(),  # e.g. items were out of stock
+        },
     )

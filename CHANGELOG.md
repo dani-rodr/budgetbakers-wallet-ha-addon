@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- GrabFood and GrabMart orders whose total was lowered after payment (e.g. items out of stock: charged ₱1,788.75, receipt ₱639) now update the original charge to the receipt total. If more than one charge could match, a notification is sent instead.
+
 ## 0.3.0
 
 - Incoming InstaPay transfers to BPI are imported from BPI's emails, into the Wallet account with that bank account number. Add `bpiinstapay@bpi.com.ph` to your Gmail filter.
